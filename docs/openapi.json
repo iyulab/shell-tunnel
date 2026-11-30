@@ -162,11 +162,11 @@
             }
           },
           "400": {
-            "description": "A JSON body was declared with Content-Type and none was sent. This route wants no body at all — send neither, or send {}.",
+            "description": "The request body is not valid JSON. Plain text, not a JSON error envelope: it is refused before any handler sees it.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "type": "string"
                 }
               }
             }
@@ -234,7 +234,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/CommandError"
                 }
               }
             }
@@ -271,7 +271,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/CommandError"
                 }
               }
             }
@@ -324,11 +324,11 @@
             }
           },
           "400": {
-            "description": "Invalid command or validation error",
+            "description": "The request body is not valid JSON. Plain text, not a JSON error envelope: it is refused before any handler sees it.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "type": "string"
                 }
               }
             }
@@ -344,7 +344,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/CommandError"
                 }
               }
             }
@@ -408,11 +408,11 @@
             }
           },
           "400": {
-            "description": "Invalid command or validation error",
+            "description": "The request body is not valid JSON. Plain text, not a JSON error envelope: it is refused before any handler sees it.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "type": "string"
                 }
               }
             }
@@ -2230,7 +2230,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/CommandError"
                 }
               }
             }
@@ -2246,7 +2246,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/CommandError"
                 }
               }
             }
@@ -2256,7 +2256,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/CommandError"
                 }
               }
             }
@@ -3850,6 +3850,29 @@
               "integer",
               "null"
             ]
+          }
+        }
+      },
+      "CommandError": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "description": "How the session, `execute` and action routes report an error. The file, process and expose routes name the first field `error` (see ErrorResponse).",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Machine-readable code",
+            "example": "SESSION_NOT_FOUND"
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable error message"
+          },
+          "details": {
+            "type": "string",
+            "description": "Additional detail, when there is any"
           }
         }
       }

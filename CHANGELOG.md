@@ -3,6 +3,14 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## 0.34.0 — unreleased
+
+### Documentation
+
+- `docs/openapi.json` describes the error bodies the session, `execute` and action routes send:
+  `{"code","message"}`, where it named the first field `error`, and plain text rather than JSON
+  for a request body that is not valid JSON.
+
 ## 0.33.1 — 2026-11-30
 
 ### Fixed
