@@ -2044,6 +2044,9 @@ since 0.33.1 the device ends its side too: a data connection still waiting for a
 request is closed when the attachment that opened it ends. Before, it stayed open
 until the process ended, and a device that kept reattaching could exhaust its
 file descriptors and answer `503 no data connection available` until restarted.
+If the device gives up a control connection that the relay still considers alive, a
+request sent on one of those waiting connections before the device re-attaches
+answers `502 device did not answer`; it did not run.
 Likewise a request whose body has not arrived 120 s after its header — the relay's
 own limit on an exchange — is given up on.
 

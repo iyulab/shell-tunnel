@@ -26,7 +26,10 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   out of file descriptors, after which it could open no new one and every request to it answered
   `503 no data connection available` until the process was restarted. A waiting connection now
   ends when the attachment that opened it ends. A request already being served is not affected,
-  and neither is a connection already carrying a WebSocket.
+  and neither is a connection already carrying a WebSocket. One
+  case answers differently: if the device gives up a control connection that the relay still
+  considers alive, a request the relay sends on one of those waiting connections before the
+  device re-attaches gets `502 device did not answer` without having run. Before, it was served.
 
 - **A request whose body does not arrive is given up on** 120 seconds after its header, the
   relay's own limit on an exchange. The device waited for it without limit.
