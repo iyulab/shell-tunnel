@@ -675,7 +675,7 @@ async fn control_session(
                             // Nothing it sends is acted on from here — the
                             // name, and everything routed by it, is no longer
                             // this session's.
-                            drain_superseded(&mut stream).await;
+                            drain_superseded(&mut stream, HEARTBEAT_TIMEOUT).await;
                         }
                     }
                     // Closed so the device reconnects: its connection may be
@@ -693,12 +693,17 @@ async fn control_session(
     }
 }
 
-/// Wait for a superseded control session's device to close it.
-async fn drain_superseded<S, E>(stream: &mut S)
+/// Wait for a superseded control session's device to close it, or to have sent
+/// nothing for `silence`.
+///
+/// The bound is on silence and not on time held: a device that ignores the
+/// notice goes on sending heartbeats and must stay held, while one whose path
+/// is gone never closes anything.
+async fn drain_superseded<S, E>(stream: &mut S, silence: Duration)
 where
     S: futures_util::Stream<Item = std::result::Result<Message, E>> + Unpin,
 {
-    while let Some(Ok(message)) = stream.next().await {
+    while let Ok(Some(Ok(message))) = tokio::time::timeout(silence, stream.next()).await {
         if matches!(message, Message::Close(_)) {
             break;
         }
@@ -1354,6 +1359,43 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replaced device whose path is gone never closes its session, and the
+    /// session would be held for the life of the relay.
+    #[tokio::test(start_paused = true)]
+    async fn a_superseded_session_that_goes_silent_is_ended() {
+        let mut silent = futures_util::stream::pending::<std::result::Result<Message, ()>>();
+        let ended = tokio::time::timeout(
+            HEARTBEAT_TIMEOUT * 2,
+            drain_superseded(&mut silent, HEARTBEAT_TIMEOUT),
+        )
+        .await;
+        assert!(ended.is_ok(), "the session outlived the silence limit");
+    }
+
+    /// The control: a device that ignores the notice keeps sending heartbeats,
+    /// and closing on it would send it back to take the name again. It is held
+    /// for as long as it speaks, however long that is.
+    #[tokio::test(start_paused = true)]
+    async fn a_superseded_session_that_keeps_speaking_is_held() {
+        let beat = HEARTBEAT_TIMEOUT / 3;
+        let mut heartbeats = Box::pin(futures_util::stream::unfold((), move |()| async move {
+            tokio::time::sleep(beat).await;
+            Some((
+                Ok::<_, ()>(Message::Text("{\"type\":\"heartbeat\"}".into())),
+                (),
+            ))
+        }));
+        let ended = tokio::time::timeout(
+            HEARTBEAT_TIMEOUT * 20,
+            drain_superseded(&mut heartbeats, HEARTBEAT_TIMEOUT),
+        )
+        .await;
+        assert!(
+            ended.is_err(),
+            "a device that was still speaking was cut off"
+        );
+    }
 
     /// The refusal these cover cannot be reached through the control loop in a
     /// test: it needs the relay to observe one device on a private address and

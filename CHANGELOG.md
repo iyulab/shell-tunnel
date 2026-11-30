@@ -15,6 +15,10 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   release binaries carry it; a project that builds this crate as a library gets it by updating
   `mio` in its own lockfile.
 
+- **The relay ends a replaced control session that has gone silent** for 90 seconds. It waited
+  for the replaced device to close the session, which a device whose path is gone never does. A
+  replaced device that is still sending heartbeats is held as before.
+
 ## 0.33.0 — 2026-11-16
 
 ### Added
