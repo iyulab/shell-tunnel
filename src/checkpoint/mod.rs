@@ -1,0 +1,627 @@
+//! Checkpoints: a folder's tree saved into a store, so that it can be brought
+//! back to a point a caller chose.
+//!
+//! The folder and the store are fixed when the server starts. Content is kept
+//! once per distinct file content, named by its SHA-256; a checkpoint is a
+//! record listing what each path held. A record says `ready` only after every
+//! object it names is on disk.
+//!
+//! One job at a time. Whatever could not be saved is listed on the checkpoint
+//! rather than left out in silence.
+//!
+//! Two limits bound the store, both chosen by the operator: how many
+//! checkpoints are kept, and how many bytes of content. Older checkpoints are
+//! removed to stay within them — failed ones first, then automatic ones, then
+//! the oldest — but the most recent explicit one is never removed to make
+//! room, and nothing is removed for a checkpoint that would not fit anyway.
+
+mod beneath;
+mod create;
+mod private;
+mod store;
+mod walk;
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+
+use store::{Shelf, Store};
+
+/// What the operator chose at startup.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// The folder checkpoints are taken of.
+    pub root: PathBuf,
+    /// Where they are kept; outside `root` and not containing it.
+    pub store: PathBuf,
+    /// How many checkpoints are kept.
+    pub keep: usize,
+    /// How many bytes of file content the store holds.
+    pub max_bytes: u64,
+    /// The largest file a checkpoint includes. `None`: whatever fits the store.
+    pub max_file_bytes: Option<u64>,
+}
+
+/// Why checkpoints could not be set up.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("{0} must be at least 1: at zero every checkpoint would be refused")]
+    ZeroLimit(&'static str),
+    #[error("the folder {} cannot be used: {source}", path.display())]
+    Root {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("the store {} and the folder {} overlap; the store must be outside the folder and not contain it", store.display(), root.display())]
+    Overlap { root: PathBuf, store: PathBuf },
+    #[error("{} holds other files; the store must be an empty directory or one this server made", .0.display())]
+    NotAStore(PathBuf),
+    #[error("{} is a link, or belongs to another account; the store must be a directory of this server's own", .0.display())]
+    Untrusted(PathBuf),
+    #[error("the store {} is in use by another process", .0.display())]
+    InUse(PathBuf),
+    #[error("the store {} cannot be used: {source}", path.display())]
+    Store {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// Why a request about a checkpoint was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CheckpointError {
+    #[error("a checkpoint job is already running; wait for it to finish")]
+    Busy,
+    #[error("no checkpoint with that id; it may have been deleted, or removed to stay within the limits")]
+    NotFound,
+    #[error("that is not a checkpoint id")]
+    BadId,
+    #[error("the store could not be used: {0}")]
+    Io(String),
+}
+
+/// Where a checkpoint is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Creating,
+    Ready,
+    Failed,
+}
+
+/// Who asked for a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// A caller asked for it.
+    Explicit,
+    /// The server took it on its own before changing the folder.
+    Auto,
+}
+
+/// Why a checkpoint failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    /// It does not fit within the store's limit, or the disk is full.
+    StoreFull,
+    /// The server stopped before it finished.
+    Interrupted,
+    /// The folder or the store could not be read or written.
+    Io,
+    /// Its record was written by a version this one cannot read, or is damaged.
+    UnreadableRecord,
+}
+
+/// How a checkpoint failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    pub reason: FailureReason,
+    pub message: String,
+}
+
+/// Why a path is not in a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// Larger than the per-file limit.
+    TooLarge,
+    /// It kept changing while it was being read.
+    Unstable,
+    /// It could not be opened or listed. For a directory, nothing under it is
+    /// in the checkpoint.
+    Unreadable,
+    /// Not a file, directory or link: a pipe, a socket, a device.
+    Unsupported,
+    /// Its name, or a link's target, is not valid Unicode.
+    NotUtf8,
+    /// The staging folder of uploads in progress.
+    UploadStaging,
+    /// Unix: a file with a second name elsewhere, owned by someone other than
+    /// the folder's owner.
+    ForeignHardLink,
+}
+
+/// One path a checkpoint does not hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    /// Relative to the folder, with `/` separators.
+    pub path: String,
+    pub reason: SkipReason,
+}
+
+/// What a caller sees of one checkpoint. Content hashes are never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub id: String,
+    pub state: State,
+    pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// When it was started, in Unix milliseconds. No two share a value.
+    pub created_at: u64,
+    /// Files saved — while `creating`, saved so far.
+    pub files: u64,
+    /// Their total size.
+    pub bytes: u64,
+    /// What is not in it, sorted by path.
+    pub skipped: Vec<Skipped>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+}
+
+/// The limits in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Limits {
+    pub keep: usize,
+    pub max_bytes: u64,
+    pub max_file_bytes: u64,
+}
+
+/// How full the store is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub checkpoints: usize,
+    /// Bytes of file content held. Records are not counted.
+    pub bytes: u64,
+}
+
+/// The folder, the store, the limits and how full it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub root: String,
+    pub store: String,
+    pub limits: Limits,
+    pub usage: Usage,
+}
+
+/// What a running job has saved so far.
+#[derive(Debug, Default)]
+struct Progress {
+    files: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// What holds the one job slot.
+#[derive(Debug)]
+enum Slot {
+    Creating {
+        summary: Summary,
+        progress: Arc<Progress>,
+    },
+    Deleting,
+}
+
+#[derive(Debug)]
+struct Locked {
+    shelf: Shelf,
+    slot: Option<Slot>,
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+
+#[derive(Debug)]
+struct Inner {
+    store: Store,
+    /// The folder, canonical.
+    root: PathBuf,
+    limits: Limits,
+    locked: Mutex<Locked>,
+    /// The worker's queue; the thread starts with the first job.
+    worker: Mutex<Option<Sender<Task>>>,
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, Locked> {
+        // A panic elsewhere leaves nothing half-updated that matters here: the
+        // records on disk are what a restart reads, and each is written whole.
+        self.locked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remove one record. Its content stays until [`Self::sweep`].
+    fn forget(&self, id: &str) -> std::io::Result<()> {
+        self.store.remove_record(id)?;
+        self.lock().shelf.records.retain(|h| h.summary.id != id);
+        Ok(())
+    }
+
+    /// Remove the content no record uses. Only the holder of the job slot may
+    /// call this, and not while its job is still storing content.
+    fn sweep(&self) -> std::io::Result<()> {
+        // Worked on a copy, so that `get` and `list` are not held up while the
+        // records are read and the files removed.
+        let mut shelf = self.lock().shelf.clone();
+        let swept = self.store.sweep(&shelf.records, &mut shelf.objects);
+        self.lock().shelf.objects = shelf.objects;
+        swept
+    }
+}
+
+/// A server's checkpoints. Cloning shares them.
+#[derive(Debug, Clone)]
+pub struct Checkpoints {
+    inner: Arc<Inner>,
+}
+
+impl Checkpoints {
+    /// Take the store, check the settings, and mark whatever a previous
+    /// process left unfinished as interrupted.
+    pub fn open(settings: Settings) -> Result<Self, OpenError> {
+        for (name, value) in [
+            ("the number of checkpoints kept", settings.keep as u64),
+            ("the store's byte limit", settings.max_bytes),
+            (
+                "the per-file byte limit",
+                settings.max_file_bytes.unwrap_or(settings.max_bytes),
+            ),
+        ] {
+            if value == 0 {
+                return Err(OpenError::ZeroLimit(name));
+            }
+        }
+        let root_error = |source| OpenError::Root {
+            path: settings.root.clone(),
+            source,
+        };
+        let root = settings.root.canonicalize().map_err(root_error)?;
+        if !root.is_dir() {
+            return Err(root_error(std::io::Error::other("not a directory")));
+        }
+        let store_error = |source| OpenError::Store {
+            path: settings.store.clone(),
+            source,
+        };
+        // Decided before the store is created, so a refused path leaves
+        // nothing behind inside the folder.
+        if is_within(&settings.store, &root).map_err(store_error)?
+            || is_within(&root, &settings.store).map_err(store_error)?
+        {
+            return Err(OpenError::Overlap {
+                root: settings.root.clone(),
+                store: settings.store.clone(),
+            });
+        }
+        let store = Store::open(&settings.store)?;
+        let shelf = store.recover().map_err(store_error)?;
+        let limits = Limits {
+            keep: settings.keep,
+            max_bytes: settings.max_bytes,
+            max_file_bytes: settings
+                .max_file_bytes
+                .unwrap_or(settings.max_bytes)
+                .min(settings.max_bytes),
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                store,
+                root,
+                limits,
+                locked: Mutex::new(Locked { shelf, slot: None }),
+                worker: Mutex::new(None),
+            }),
+        })
+    }
+
+    /// Reserve the job slot for a new checkpoint. Nothing is saved until
+    /// [`Job::run`]; a job dropped without running reads as interrupted.
+    pub fn begin(&self, label: Option<String>) -> Result<Job, CheckpointError> {
+        let mut locked = self.inner.lock();
+        if locked.slot.is_some() {
+            return Err(CheckpointError::Busy);
+        }
+        let id = new_id().map_err(CheckpointError::Io)?;
+        let newest = locked
+            .shelf
+            .records
+            .iter()
+            .map(|held| held.summary.created_at)
+            .max();
+        let summary = Summary {
+            id,
+            state: State::Creating,
+            kind: Kind::Explicit,
+            label,
+            created_at: now_ms().max(newest.map_or(0, |at| at + 1)),
+            files: 0,
+            bytes: 0,
+            skipped: Vec::new(),
+            failure: None,
+        };
+        self.inner
+            .store
+            .write_marker(&self.inner.root, &summary)
+            .map_err(|e| CheckpointError::Io(e.to_string()))?;
+        let progress = Arc::new(Progress::default());
+        locked.slot = Some(Slot::Creating {
+            summary: summary.clone(),
+            progress: Arc::clone(&progress),
+        });
+        Ok(Job {
+            inner: Arc::clone(&self.inner),
+            summary,
+            progress,
+            finished: false,
+        })
+    }
+
+    /// Start a checkpoint on the worker thread and answer at once. `done` is
+    /// told how it ended, after the job slot is free again.
+    pub fn create(
+        &self,
+        label: Option<String>,
+        done: impl FnOnce(&Summary) + Send + 'static,
+    ) -> Result<Summary, CheckpointError> {
+        let job = self.begin(label)?;
+        let accepted = job.summary.clone();
+        self.submit(Box::new(move || done(&job.run())))?;
+        Ok(accepted)
+    }
+
+    /// Hand a task to the one worker thread, starting it if need be.
+    ///
+    /// A thread of its own: reading a large tree would otherwise hold a slot of
+    /// the blocking pool that `execute` and the file API share.
+    fn submit(&self, task: Task) -> Result<(), CheckpointError> {
+        let mut worker = self.inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = match worker.as_ref() {
+            Some(queue) => queue,
+            None => {
+                let (queue, tasks) = channel::<Task>();
+                std::thread::Builder::new()
+                    .name("checkpoint".to_string())
+                    .spawn(move || {
+                        for task in tasks {
+                            // A job that panics records itself as interrupted
+                            // while unwinding; the next one still has a worker.
+                            let _ = catch_unwind(AssertUnwindSafe(task));
+                        }
+                    })
+                    .map_err(|e| CheckpointError::Io(e.to_string()))?;
+                worker.insert(queue)
+            }
+        };
+        queue
+            .send(task)
+            .map_err(|_| CheckpointError::Io("the checkpoint worker has stopped".to_string()))
+    }
+
+    /// Every checkpoint, newest first.
+    pub fn list(&self) -> Vec<Summary> {
+        let locked = self.inner.lock();
+        let mut all: Vec<Summary> = locked
+            .shelf
+            .records
+            .iter()
+            .map(|held| held.summary.clone())
+            .collect();
+        if let Some(running) = locked.running() {
+            all.push(running);
+        }
+        all.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        all
+    }
+
+    /// One checkpoint.
+    pub fn get(&self, id: &str) -> Result<Summary, CheckpointError> {
+        check_id(id)?;
+        let locked = self.inner.lock();
+        if let Some(running) = locked.running().filter(|running| running.id == id) {
+            return Ok(running);
+        }
+        locked
+            .shelf
+            .records
+            .iter()
+            .find(|held| held.summary.id == id)
+            .map(|held| held.summary.clone())
+            .ok_or(CheckpointError::NotFound)
+    }
+
+    /// Remove one checkpoint and the content only it used.
+    pub fn delete(&self, id: &str) -> Result<(), CheckpointError> {
+        check_id(id)?;
+        {
+            let mut locked = self.inner.lock();
+            if locked.slot.is_some() {
+                return Err(CheckpointError::Busy);
+            }
+            if !locked.shelf.records.iter().any(|h| h.summary.id == id) {
+                return Err(CheckpointError::NotFound);
+            }
+            locked.slot = Some(Slot::Deleting);
+        }
+        // The slot keeps jobs out while the content is being collected.
+        let result = self.inner.forget(id).and_then(|()| self.inner.sweep());
+        self.inner.lock().slot = None;
+        result.map_err(|e| CheckpointError::Io(e.to_string()))
+    }
+
+    /// Whether a job holds the slot.
+    pub fn is_busy(&self) -> bool {
+        self.inner.lock().slot.is_some()
+    }
+
+    /// The folder, the store, the limits and how full it is.
+    pub fn report(&self) -> Report {
+        let locked = self.inner.lock();
+        Report {
+            root: displayable(&self.inner.root),
+            store: displayable(self.inner.store.dir()),
+            limits: self.inner.limits,
+            usage: Usage {
+                checkpoints: locked.shelf.records.len(),
+                bytes: locked.shelf.used(),
+            },
+        }
+    }
+}
+
+impl Locked {
+    /// The checkpoint being created, with what it has saved so far.
+    fn running(&self) -> Option<Summary> {
+        match &self.slot {
+            Some(Slot::Creating { summary, progress }) => {
+                let mut running = summary.clone();
+                running.files = progress.files.load(Ordering::Relaxed);
+                running.bytes = progress.bytes.load(Ordering::Relaxed);
+                Some(running)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A reserved job slot.
+#[derive(Debug)]
+pub struct Job {
+    inner: Arc<Inner>,
+    summary: Summary,
+    progress: Arc<Progress>,
+    finished: bool,
+}
+
+impl Job {
+    /// The id of the checkpoint being created.
+    pub fn id(&self) -> &str {
+        &self.summary.id
+    }
+
+    /// Save the folder, on this thread, and say how it ended.
+    pub fn run(mut self) -> Summary {
+        let summary = create::run(&self.inner, &self.summary, &self.progress);
+        self.finish();
+        summary
+    }
+
+    fn finish(&mut self) {
+        self.finished = true;
+        self.inner.lock().slot = None;
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.finished {
+            create::fail(
+                &self.inner,
+                &self.summary,
+                Failure {
+                    reason: FailureReason::Interrupted,
+                    message: "the checkpoint was abandoned before it finished".to_string(),
+                },
+            );
+            self.finish();
+        }
+    }
+}
+
+/// Whether `inner` is `outer` or lies under it. Neither has to exist.
+pub fn is_within(inner: &Path, outer: &Path) -> std::io::Result<bool> {
+    let inner = settle(inner)?;
+    let outer = settle(outer)?;
+    Ok(inner.starts_with(&outer) || inner.ancestors().any(|a| same_entry(a, &outer)))
+}
+
+/// A path with whatever part of it exists resolved, and the rest as written.
+fn settle(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::env::current_dir()?.join(path);
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(found) => {
+                return Ok(rest.iter().rev().fold(found, |acc, part| acc.join(part)));
+            }
+            Err(error) => {
+                let (Some(parent), Some(Component::Normal(name))) =
+                    (existing.parent(), existing.components().next_back())
+                else {
+                    return Err(error);
+                };
+                rest.push(name);
+                existing = parent;
+            }
+        }
+    }
+}
+
+/// Whether two existing paths are one entry, however each was spelled — a
+/// case-insensitive filesystem or a bind mount gives one directory two names.
+#[cfg(unix)]
+fn same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// `canonicalize` already answers with the name on disk here.
+#[cfg(not(unix))]
+fn same_entry(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+/// A path as an operator would write it, without Windows' `\\?\` prefix.
+fn displayable(path: &Path) -> String {
+    let rendered = path.display().to_string();
+    rendered
+        .strip_prefix(r"\\?\")
+        .map(str::to_string)
+        .unwrap_or(rendered)
+}
+
+const ID_PREFIX: &str = "cp-";
+const ID_BYTES: usize = 8;
+
+/// Random, so an id is never reused — not after a deletion, not after a
+/// restart.
+fn new_id() -> Result<String, String> {
+    let mut bytes = [0_u8; ID_BYTES];
+    getrandom::fill(&mut bytes).map_err(|e| format!("no random bytes for an id: {e}"))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{ID_PREFIX}{hex}"))
+}
+
+/// An id becomes a file name, so only the shape this server makes is accepted.
+fn check_id(id: &str) -> Result<(), CheckpointError> {
+    let well_formed = id.strip_prefix(ID_PREFIX).is_some_and(|hex| {
+        hex.len() == ID_BYTES * 2 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if well_formed {
+        Ok(())
+    } else {
+        Err(CheckpointError::BadId)
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

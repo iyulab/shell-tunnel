@@ -61,6 +61,7 @@
 pub mod actions;
 pub mod api;
 pub mod audit;
+pub mod checkpoint;
 pub mod cli;
 pub mod config;
 #[cfg(feature = "relay-client")]

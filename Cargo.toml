@@ -167,6 +167,12 @@ windows-sys = { version = "0.61", features = [
     # UTF-8 (`GetOEMCP`, `MultiByteToWideChar`, `IsDBCSLeadByteEx`); see
     # `src/output/decode.rs`.
     "Win32_Globalization",
+    # Checkpoints: asking an open file where it is, so that a path swapped for
+    # a link is not read (`src/checkpoint/beneath.rs`), and checking who owns
+    # the store and closing it to others (`src/checkpoint/private.rs`).
+    "Win32_Storage_FileSystem",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
 ] }
 
 
