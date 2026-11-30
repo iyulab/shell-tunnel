@@ -675,11 +675,7 @@ async fn control_session(
                             // Nothing it sends is acted on from here — the
                             // name, and everything routed by it, is no longer
                             // this session's.
-                            while let Some(Ok(message)) = stream.next().await {
-                                if matches!(message, Message::Close(_)) {
-                                    break;
-                                }
-                            }
+                            drain_superseded(&mut stream).await;
                         }
                     }
                     // Closed so the device reconnects: its connection may be
@@ -694,6 +690,18 @@ async fn control_session(
 
     if state.devices.detach(&device) {
         tracing::info!(target: "relay", device_id = %device_id, "device detached");
+    }
+}
+
+/// Wait for a superseded control session's device to close it.
+async fn drain_superseded<S, E>(stream: &mut S)
+where
+    S: futures_util::Stream<Item = std::result::Result<Message, E>> + Unpin,
+{
+    while let Some(Ok(message)) = stream.next().await {
+        if matches!(message, Message::Close(_)) {
+            break;
+        }
     }
 }
 
