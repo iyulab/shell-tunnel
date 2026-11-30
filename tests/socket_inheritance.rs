@@ -7,8 +7,9 @@
 //! runtime's I/O layer creates sockets, so this pins the behaviour against the
 //! resolved dependency versions rather than against code in this crate.
 
+use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -52,6 +53,23 @@ async fn sees_the_close(stream: &mut TcpStream) -> bool {
         tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await,
         Ok(Ok(0)) | Ok(Err(_))
     )
+}
+
+/// Whether `address` can be listened on again within a few seconds.
+///
+/// Not judged on the first attempt. On Unix a process being started holds a
+/// copy of its parent's descriptors between its fork and its exec, and the
+/// other tests here start processes while this one runs. Such a copy is gone in
+/// moments; an inherited one lasts as long as the child does.
+async fn binds_again(address: SocketAddr) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpListener::bind(address).await {
+            Ok(_) => return Ok(()),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -118,7 +136,7 @@ async fn a_listening_port_is_free_again_while_a_child_is_still_running() {
     let _child = Lingering::start();
     drop(listener);
 
-    TcpListener::bind(address)
+    binds_again(address)
         .await
         .expect("the child is holding the listening port");
 }
