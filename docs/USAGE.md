@@ -2039,6 +2039,12 @@ timeouts removes that gap instead of recovering from it: a request should
 never again be the first thing to discover a pooled connection has gone
 stale from sitting unused.
 
+The recycle's close cannot reach a device over a path that has already died, so
+since 0.33.1 the device ends its side too: a data connection still waiting for a
+request is closed when the attachment that opened it ends. Before, it stayed open
+until the process ended, and a device that kept reattaching could exhaust its
+file descriptors and answer `503 no data connection available` until restarted.
+
 Chunk size is not a tuning knob for this. There is no per-chunk
 acknowledgement and no window: a bigger chunk is one bigger frame. `chunk_size`
 exists for the relay's body ceiling and its per-request deadline (§3.2), and the

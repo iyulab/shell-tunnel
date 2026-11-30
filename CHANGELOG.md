@@ -19,6 +19,15 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   for the replaced device to close the session, which a device whose path is gone never does. A
   replaced device that is still sending heartbeats is held as before.
 
+- **A device no longer accumulates idle data connections whose path died.** A data connection
+  waiting for a request had no end of its own: when the network dropped it without a close — a
+  forgotten NAT mapping, for one — it stayed open on the device for the life of the process, and
+  reattaching did not close it. A device that reattached repeatedly collected them until it ran
+  out of file descriptors, after which it could open no new one and every request to it answered
+  `503 no data connection available` until the process was restarted. A waiting connection now
+  ends when the attachment that opened it ends. A request already being served is not affected,
+  and neither is a connection already carrying a WebSocket.
+
 ## 0.33.0 — 2026-11-16
 
 ### Added

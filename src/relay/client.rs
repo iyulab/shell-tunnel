@@ -527,6 +527,12 @@ pub(crate) async fn attach_paced(
     // lost request into a relay fallback rather than a hang.
     let mut pending_direct: Option<String> = None;
 
+    // Nothing is ever sent on this. It is held for as long as this attachment
+    // lives and dropped on every way out of this function, including the future
+    // being dropped, which is what ends the wait of each data connection that
+    // is still waiting for a request (see `serve_one`).
+    let (attachment, _) = tokio::sync::watch::channel(());
+
     loop {
         tokio::select! {
             incoming = control.next() => {
@@ -542,6 +548,7 @@ pub(crate) async fn attach_paced(
                                 attach_id.clone(),
                                 streams,
                                 liveness.silence_limit,
+                                attachment.subscribe(),
                             );
                         }
                     }
@@ -745,9 +752,18 @@ fn spawn_data_connection(
     attach_id: Option<String>,
     streams: bool,
     dial_deadline: Duration,
+    attachment: tokio::sync::watch::Receiver<()>,
 ) {
     tokio::spawn(async move {
-        if let Err(e) = serve_one(&config, &device_id, attach_id, streams, dial_deadline).await {
+        let served = serve_one(
+            &config,
+            &device_id,
+            attach_id,
+            streams,
+            dial_deadline,
+            attachment,
+        );
+        if let Err(e) = served.await {
             tracing::debug!(target: "relay-client", "data connection ended: {e}");
         }
     });
@@ -863,6 +879,7 @@ async fn serve_one(
     attach_id: Option<String>,
     streams: bool,
     dial_deadline: Duration,
+    mut attachment: tokio::sync::watch::Receiver<()>,
 ) -> Result<()> {
     let mut conn = match open_data_connection(config, device_id, attach_id, dial_deadline).await {
         Ok(conn) => conn,
@@ -874,8 +891,22 @@ async fn serve_one(
         }
     };
 
+    // Waiting for a request has no deadline of its own: a pooled connection is
+    // idle until a caller needs it. What bounds it is the attachment that asked
+    // for it, since a path that died without a close never ends this read. Once
+    // a request has arrived it runs to its end whatever becomes of the
+    // attachment.
     let request: ProxyRequest = loop {
-        match conn.next().await {
+        let incoming = tokio::select! {
+            // A request that has already arrived is served even if the
+            // attachment ended along with it.
+            biased;
+            incoming = conn.next() => incoming,
+            // Resolves only when the sending side is dropped, including when
+            // that happened before this connection finished opening.
+            _ = attachment.changed() => return Ok(()),
+        };
+        match incoming {
             Some(Ok(Message::Text(text))) => {
                 break serde_json::from_str(&text)
                     .map_err(|e| ShellTunnelError::Tunnel(format!("bad request header: {e}")))?
@@ -3079,6 +3110,212 @@ mod tests {
         let config = config(&relay_that_takes_data_connections().await);
         let opened = open_data_connection(&config, "d", None, Duration::from_secs(10)).await;
         assert!(opened.is_ok(), "{:?}", opened.err());
+    }
+
+    /// What happened to one data connection of [`pooling_relay`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DataSeen {
+        Opened,
+        Answered(u16),
+        Closed,
+    }
+
+    /// What [`pooling_relay`] does with a data connection once it is attached.
+    #[derive(Clone, Copy)]
+    enum OnData {
+        /// Nothing at all: a pooled connection, or one whose path died.
+        Silent,
+        /// A whole request.
+        Request,
+    }
+
+    /// A relay that enrolls the device, asks it for `count` data connections
+    /// and reports what happens to each. With `ack` the control channel stays
+    /// alive; without it the device gives the attachment up at its silence
+    /// limit. It never closes a data connection itself, so a close seen here is
+    /// the device's.
+    async fn pooling_relay(
+        count: usize,
+        ack: bool,
+        on_data: OnData,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<DataSeen>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
+                        return;
+                    };
+                    let Some(Ok(Message::Text(first))) = ws.next().await else {
+                        return;
+                    };
+                    match serde_json::from_str::<DeviceMessage>(&first).unwrap() {
+                        DeviceMessage::Enroll { .. } => {
+                            for message in [
+                                RelayMessage::Enrolled {
+                                    device_id: "d".into(),
+                                    public_url: "http://relay/d/d".into(),
+                                    reflexive_addr: None,
+                                    attach_id: None,
+                                    relay_version: None,
+                                    streams_responses: false,
+                                },
+                                RelayMessage::OpenData { count },
+                            ] {
+                                let json = serde_json::to_string(&message).unwrap();
+                                ws.send(Message::Text(json)).await.unwrap();
+                            }
+                            while let Some(Ok(_)) = ws.next().await {
+                                if ack {
+                                    let ack =
+                                        serde_json::to_string(&RelayMessage::HeartbeatAck).unwrap();
+                                    if ws.send(Message::Text(ack)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = tx.send(DataSeen::Opened);
+                            if !matches!(on_data, OnData::Silent) {
+                                let header = serde_json::to_string(&ProxyRequest {
+                                    method: "GET".to_string(),
+                                    path: "/health".to_string(),
+                                    headers: Vec::new(),
+                                    websocket: false,
+                                })
+                                .unwrap();
+                                ws.send(Message::Text(header)).await.unwrap();
+                                if let OnData::Request = on_data {
+                                    ws.send(Message::Binary(Vec::new())).await.unwrap();
+                                }
+                            }
+                            while let Some(Ok(message)) = ws.next().await {
+                                if let Message::Text(text) = message {
+                                    if let Ok(head) = serde_json::from_str::<ProxyResponse>(&text) {
+                                        let _ = tx.send(DataSeen::Answered(head.status));
+                                    }
+                                }
+                            }
+                            let _ = tx.send(DataSeen::Closed);
+                        }
+                    }
+                });
+            }
+        });
+        (format!("ws://{addr}"), rx)
+    }
+
+    /// How long an event that is expected may take. Generous on purpose: it is
+    /// reached only when the thing being waited for does not happen.
+    const EVENTUALLY: Duration = Duration::from_secs(30);
+
+    /// Collect reports into `seen` until `what` has been reported `n` times.
+    async fn until(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataSeen>,
+        seen: &mut Vec<DataSeen>,
+        what: DataSeen,
+        n: usize,
+    ) {
+        let end = tokio::time::Instant::now() + EVENTUALLY;
+        while times(seen, what) < n {
+            match tokio::time::timeout_at(end, rx.recv()).await {
+                Ok(Some(next)) => seen.push(next),
+                _ => panic!("expected {n} of {what:?}, saw {seen:?}"),
+            }
+        }
+    }
+
+    fn times(seen: &[DataSeen], what: DataSeen) -> usize {
+        seen.iter().filter(|s| **s == what).count()
+    }
+
+    // The multi-thread flavor below is the one the binary runs on: these are
+    // about what spawned connection tasks do while the attachment's own task
+    // ends.
+
+    /// A connection waiting for a request belongs to the attachment that asked
+    /// for it. Left to wait after that attachment is gone, it holds its socket
+    /// for the life of the process whenever the path died without a close, and a
+    /// device that keeps reattaching runs out of file descriptors.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_data_connections_close_when_the_attachment_ends() {
+        let identity = super::super::direct::DirectIdentity::generate().unwrap();
+        let (url, mut rx) = pooling_relay(4, false, OnData::Silent).await;
+        let ended = tokio::time::timeout(
+            EVENTUALLY,
+            attach_paced(&config(&url), &identity, &mut None, FAST),
+        )
+        .await
+        .expect("a silent relay must not hold the device forever");
+        assert_eq!(ended.unwrap(), AttachEnd::Closed);
+
+        until(&mut rx, &mut Vec::new(), DataSeen::Closed, 4).await;
+    }
+
+    /// The control for the test above: while the attachment lives, waiting
+    /// connections are left alone well past the silence limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_data_connections_stay_open_while_the_attachment_lives() {
+        let identity = super::super::direct::DirectIdentity::generate().unwrap();
+        let (url, mut rx) = pooling_relay(12, true, OnData::Silent).await;
+        let config = config(&url);
+        let mut none = None;
+        let attached = attach_paced(&config, &identity, &mut none, FAST);
+        let observed = async {
+            let mut seen = Vec::new();
+            until(&mut rx, &mut seen, DataSeen::Opened, 12).await;
+            let settled = tokio::time::Instant::now() + FAST.silence_limit * 2;
+            while let Ok(Some(next)) = tokio::time::timeout_at(settled, rx.recv()).await {
+                seen.push(next);
+            }
+            seen
+        };
+        let seen = tokio::select! {
+            ended = attached => panic!("the attachment ended: {ended:?}"),
+            seen = observed => seen,
+        };
+        assert_eq!(times(&seen, DataSeen::Closed), 0, "{seen:?}");
+    }
+
+    /// Ending an attachment ends the waiting, not the work: a request that has
+    /// arrived is answered even though the attachment that opened its
+    /// connection is over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_being_served_outlives_its_attachment() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            // Answer only once the attachment is known to be over.
+            let _ = released.await;
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut socket,
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nOK",
+            )
+            .await;
+        });
+
+        let identity = super::super::direct::DirectIdentity::generate().unwrap();
+        let (url, mut rx) = pooling_relay(1, false, OnData::Request).await;
+        let mut config = config(&url);
+        config.local = local;
+        let ended = tokio::time::timeout(
+            EVENTUALLY,
+            attach_paced(&config, &identity, &mut None, FAST),
+        )
+        .await
+        .expect("a silent relay must not hold the device forever");
+        assert_eq!(ended.unwrap(), AttachEnd::Closed);
+        let _ = release.send(());
+
+        until(&mut rx, &mut Vec::new(), DataSeen::Answered(200), 1).await;
     }
 
     #[test]
