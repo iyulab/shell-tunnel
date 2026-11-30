@@ -52,6 +52,10 @@ pub enum ShellTunnelError {
     #[error("command execution failed: {0}")]
     ExecutionFailed(String),
 
+    /// The command cannot be run as written; nothing was started.
+    #[error(transparent)]
+    Refused(#[from] crate::execution::Refusal),
+
     /// Output parsing error.
     #[error("output parse error: {0}")]
     ParseError(String),

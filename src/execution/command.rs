@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::refusal::Refusal;
+
 /// How a command's process is made.
 ///
 /// Two shapes because two callers want opposite things. `/execute` hands its
@@ -161,6 +163,29 @@ impl Command {
         self.timeout
             .unwrap_or(super::executor::DEFAULT_TIMEOUT)
             .clamp(super::executor::MIN_TIMEOUT, super::executor::MAX_TIMEOUT)
+    }
+
+    /// Refuse a shell command line that would not run as written. An argv
+    /// command involves no shell and is not judged.
+    pub(crate) fn check_command_line(&self) -> Result<(), Refusal> {
+        match &self.invocation {
+            Invocation::Shell(line) => Refusal::of_command_line(line),
+            Invocation::Argv(_) => Ok(()),
+        }
+    }
+
+    /// Everything that can be refused before this command starts. Reads the
+    /// filesystem, so it belongs on a thread that may block.
+    ///
+    /// The directory is judged for shell commands only: an argv command's
+    /// directory comes from the server's own configuration, so a missing one
+    /// is the server's failure rather than the caller's.
+    pub(crate) fn check_runnable(&self) -> Result<(), Refusal> {
+        self.check_command_line()?;
+        match (&self.invocation, &self.working_dir) {
+            (Invocation::Shell(_), Some(dir)) => Refusal::of_working_dir(dir),
+            _ => Ok(()),
+        }
     }
 }
 

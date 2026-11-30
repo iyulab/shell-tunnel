@@ -361,13 +361,18 @@
             }
           },
           "422": {
-            "description": "A field in the request body that this server does not recognise. Plain text, not the JSON error envelope: the body is rejected while being deserialised, before any handler sees it. The message names the offending field and lists the accepted ones. Usually a misspelling (`workingDir` for `working_dir`), or an `args` array, which this API does not take — `command` is the whole command line. Before 0.15.0 the field was dropped and the request ran with that field's default, answering success.",
+            "description": "A field in the request body that this server does not recognise. Plain text, not the JSON error envelope: the body is rejected while being deserialised, before any handler sees it. The message names the offending field and lists the accepted ones. Usually a misspelling (`workingDir` for `working_dir`), or an `args` array, which this API does not take — `command` is the whole command line. Before 0.15.0 the field was dropped and the request ran with that field's default, answering success.\n\nOr, as a JSON `CommandError`, a request that is refused with nothing run (since 0.34.0): `EMPTY_COMMAND` (empty or only whitespace), `MULTILINE_COMMAND` (Windows only: more than one line; line breaks around a single line are accepted), `INVALID_COMMAND` (a NUL character), `WORKING_DIR_UNUSABLE` (`working_dir` is missing, not a directory, or on Unix cannot be entered).",
             "content": {
               "text/plain": {
                 "schema": {
                   "type": "string"
                 },
                 "example": "Failed to deserialize the JSON body into the target type: workingDir: unknown field `workingDir`, expected one of `command`, `working_dir`, `env`, `timeout_secs`, `max_output_bytes` at line 1 column 33"
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandError"
+                }
               }
             }
           },
@@ -435,13 +440,18 @@
             }
           },
           "422": {
-            "description": "A field in the request body that this server does not recognise. Plain text, not the JSON error envelope: the body is rejected while being deserialised, before any handler sees it. The message names the offending field and lists the accepted ones. Usually a misspelling (`workingDir` for `working_dir`), or an `args` array, which this API does not take — `command` is the whole command line. Before 0.15.0 the field was dropped and the request ran with that field's default, answering success.",
+            "description": "A field in the request body that this server does not recognise. Plain text, not the JSON error envelope: the body is rejected while being deserialised, before any handler sees it. The message names the offending field and lists the accepted ones. Usually a misspelling (`workingDir` for `working_dir`), or an `args` array, which this API does not take — `command` is the whole command line. Before 0.15.0 the field was dropped and the request ran with that field's default, answering success.\n\nOr, as a JSON `CommandError`, a request that is refused with nothing run (since 0.34.0): `EMPTY_COMMAND` (empty or only whitespace), `MULTILINE_COMMAND` (Windows only: more than one line; line breaks around a single line are accepted), `INVALID_COMMAND` (a NUL character), `WORKING_DIR_UNUSABLE` (`working_dir` is missing, not a directory, or on Unix cannot be entered).",
             "content": {
               "text/plain": {
                 "schema": {
                   "type": "string"
                 },
                 "example": "Failed to deserialize the JSON body into the target type: workingDir: unknown field `workingDir`, expected one of `command`, `working_dir`, `env`, `timeout_secs`, `max_output_bytes` at line 1 column 33"
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandError"
+                }
               }
             }
           },
@@ -1744,7 +1754,19 @@
             "$ref": "#/components/responses/ForbiddenError"
           },
           "422": {
-            "description": "A body field this server does not recognise."
+            "description": "A body field this server does not recognise (plain text). Or, as the JSON error envelope, a request that is refused with nothing started (since 0.34.0): `empty-command`, `multiline-command` (Windows only), `invalid-command`, `working-dir-unusable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "description": "`too-many-processes`.",
@@ -2888,7 +2910,7 @@
         "properties": {
           "command": {
             "type": "string",
-            "description": "Command to execute",
+            "description": "The command line, handed to the platform shell (`cmd /c` or `/bin/sh -c`). On Windows it must be a single line: see the 422 response.",
             "example": "ls -la"
           },
           "working_dir": {

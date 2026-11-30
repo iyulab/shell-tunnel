@@ -403,6 +403,20 @@ Before 0.15.1 a quote in `command` reached the Windows shell as `\"`, so
 `dir /b "C:\Program Files"` was a syntax error and `powershell -c "a | b"` ran
 only `a`. A path containing a space had no working form at all.
 
+**Four kinds of request are refused with `422`, and nothing runs** (since 0.34.0):
+
+| `code` | When |
+|---|---|
+| `EMPTY_COMMAND` | `command` is empty or only whitespace. Before, it succeeded having done nothing |
+| `MULTILINE_COMMAND` | **Windows only**: `command` has more than one line. `cmd /c` ran the first, dropped the rest and answered `success: true`; a lone carriage return was dropped and joined its neighbours. Line breaks before or after a single line are accepted. Join commands with `&&` or `&`, or write a script file (`PUT .../fs/file`, §3.1) and run it. On Unix `sh -c` runs every line, so nothing is refused |
+| `INVALID_COMMAND` | `command` contains a NUL character |
+| `WORKING_DIR_UNUSABLE` | `working_dir` does not exist, is not a directory, or on Unix cannot be entered. Before, this was a `500` |
+
+The body is `{"code":"…","message":"…"}`. A background process (§3.3) is refused on
+the same grounds, in that route's form: `{"error":"multiline-command", …}`, with
+`empty-command`, `invalid-command` and `working-dir-unusable`. Over a WebSocket the
+refusal is an `error` message carrying the same `code` as above.
+
 **A field this server does not recognise is refused, not ignored.** Misspell one
 — `workingDir` for `working_dir`, `timeoutSecs` for `timeout_secs` — and the
 request fails naming the field and listing the accepted ones, rather than
@@ -1464,6 +1478,9 @@ started without `--fs-root`, a token holding `fs.read` can list every directory 
 and the trail stays empty for it — what it then downloads shows up, where it looked does not. Before
 0.33.0 no read was recorded at all.
 
+A command refused for one of the four reasons in §3 (empty, more than one line on
+Windows, a NUL, an unusable `working_dir`) writes nothing: nothing ran.
+
 A request whose *path* does not resolve — missing, malformed, or escaping
 `--fs-root` — is turned away by machinery shared with `list`, `stat`, and
 `download`, and writes nothing on any of those routes.
@@ -2404,6 +2421,7 @@ startup rather than serving local-only.
 | **413** | request body over 8 MiB (refused by the relay, and — since 0.24.0 — by the server itself with the plain-text `request body exceeds the server's ceiling`, on every route), over 2 MiB on a route that does not set its own ceiling — `.../execute`, `POST .../fs/uploads` — (refused by the server), an upload chunk over `chunk_size`, or a relayed response over the relay's 16 MiB ceiling (row above) | split the request; bulk bytes belong in an upload session, not in a JSON body. For the response-side case, use `Range` instead |
 | **409** `offset-mismatch` on a chunk `PATCH` | chunk does not continue from the session offset | resend from the `offset` in the body. This is also the cheapest way to recover from a `504` — resending the lost chunk unchanged answers with the true offset (§3.2) |
 | **409** `destination-busy` on `POST .../fs/uploads` | a live session already targets this path | the body names it in `upload_id`. Resume it (`GET .../uploads/{upload_id}` for its offset) or abandon it (`DELETE`). An idle session is swept after an hour, but do not wait for that |
+| **422** `EMPTY_COMMAND`, `MULTILINE_COMMAND`, `INVALID_COMMAND`, `WORKING_DIR_UNUSABLE` (lower-case with hyphens on `/api/v1/processes`) | the command or its directory was refused (§3) | **nothing ran**; change the request. Retrying it unchanged answers the same |
 | **422** `checksum-mismatch` on `.../complete` | assembled bytes do not match the declared `sha256` | the session is discarded; open a new one |
 | **507** on an upload | destination's filesystem is out of space, or a quota on it is exhausted | free space and retry. A quota counts on both platforms — `EDQUOT` on Unix, `ERROR_DISK_QUOTA_EXCEEDED` on Windows — so a volume with space left can still answer this |
 | **422** `unknown field \`…\`, expected one of …` | a JSON body carries a field this server does not recognise — usually a misspelling such as `workingDir` for `working_dir`, or an `args` array, which `/execute` does not take (§3) | use the name the message lists. Nothing ran |

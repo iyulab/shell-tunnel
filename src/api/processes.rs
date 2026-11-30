@@ -60,6 +60,11 @@ fn refusal(error: ProcessError) -> Response {
             "signal-unsupported",
             "this platform cannot deliver that signal; terminate or kill instead",
         ),
+        ProcessError::Refused(why) => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            why.slug(),
+            &why.to_string(),
+        ),
         ProcessError::Io(detail) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "process-failed",

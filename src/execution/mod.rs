@@ -25,6 +25,7 @@ mod command;
 mod executor;
 mod pipe;
 pub mod processes;
+mod refusal;
 mod result;
 
 pub use command::{Command, CommandBuilder, Invocation};
@@ -32,4 +33,5 @@ pub use executor::{
     execute_simple, execute_with_timeout, CommandExecutor, DEFAULT_TIMEOUT, MAX_TIMEOUT,
     MIN_TIMEOUT,
 };
+pub use refusal::Refusal;
 pub use result::{ExecutionResult, OutputChunk, OutputSource};

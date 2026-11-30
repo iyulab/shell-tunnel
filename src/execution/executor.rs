@@ -153,6 +153,9 @@ fn run_command_streaming(
     kill_orphans: bool,
     mut on_chunk: impl FnMut(&[u8], OutputSource),
 ) -> Result<ExecutionResult> {
+    // Refused before anything is started.
+    command.check_runnable()?;
+
     let start = Instant::now();
     let timeout_duration = command.effective_timeout();
 
@@ -519,6 +522,11 @@ impl CommandExecutor {
         mpsc::Receiver<OutputChunk>,
         tokio::task::JoinHandle<Result<ExecutionResult>>,
     )> {
+        // Said here rather than only through the handle, so a streaming caller
+        // learns of it before it starts waiting for output. The directory is
+        // left to the blocking core, which reads the filesystem off this thread.
+        command.check_command_line()?;
+
         let (tx, rx) = mpsc::channel::<OutputChunk>(64);
         let command = command.clone();
         let kill_orphans = self.kill_orphans;

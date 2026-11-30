@@ -28,12 +28,14 @@
 //! than skipping silently.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::pipe::{PipeDrain, PipeFeed};
+use super::refusal::Refusal;
 use crate::audit::{AuditEvent, AuditSink, Identity};
 use crate::process::{shell_command, KillGroup};
 
@@ -133,6 +135,8 @@ pub enum ProcessError {
     SignalUnsupported,
     /// The OS refused: spawn, write, or signal.
     Io(String),
+    /// The start request cannot be run as written; nothing was started.
+    Refused(Refusal),
 }
 
 /// What a caller sees of one handle.
@@ -384,6 +388,11 @@ impl ProcessTable {
         request: &StartRequest,
         identity: Option<Identity>,
     ) -> Result<ProcessInfo, ProcessError> {
+        Refusal::of_command_line(&request.command).map_err(ProcessError::Refused)?;
+        if let Some(dir) = &request.working_dir {
+            Refusal::of_working_dir(Path::new(dir)).map_err(ProcessError::Refused)?;
+        }
+
         // The place is taken, and the lock let go, *before* the child is spawned.
         // Creating a process is the slow part — a few milliseconds idle, hundreds
         // under load on Windows — and every reader of this table (each long-poll,

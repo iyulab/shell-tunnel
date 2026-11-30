@@ -447,3 +447,69 @@ async fn ws_execute_takes_stdin_and_names_each_chunks_pipe() {
     let result = result.expect("a result message");
     assert_eq!(result["stdin_written"], 14, "{result}");
 }
+
+/// A command the server cannot run as written is answered with an error frame
+/// naming why, on both socket routes, and the socket stays usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_refuses_a_command_it_cannot_run_as_written() {
+    let addr = spawn_server().await;
+    let session = reqwest_lite::Client
+        .post_json(&format!("http://{addr}/api/v1/sessions"), "{}")
+        .await
+        .expect("create session")["session_id"]
+        .as_u64()
+        .expect("a session id");
+
+    let mut refused = vec![(r#""""#, "EMPTY_COMMAND")];
+    if cfg!(windows) {
+        refused.push((r#""echo one\necho two""#, "MULTILINE_COMMAND"));
+    }
+
+    for path in [
+        "/api/v1/ws".to_string(),
+        format!("/api/v1/sessions/{session}/ws"),
+    ] {
+        let (mut ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}{path}"))
+            .await
+            .expect("WebSocket connect failed");
+
+        for (command, code) in &refused {
+            ws.send(Message::text(format!(
+                r#"{{"type":"execute","command":{command}}}"#
+            )))
+            .await
+            .expect("send failed");
+            let frame = first_error_or_result(&mut ws).await;
+            assert_eq!(frame["type"], "error", "{path} {command}: {frame}");
+            assert_eq!(frame["code"], *code, "{path} {command}: {frame}");
+        }
+
+        ws.send(Message::text(
+            r#"{"type":"execute","command":"echo still_here"}"#,
+        ))
+        .await
+        .expect("send failed");
+        let frame = first_error_or_result(&mut ws).await;
+        assert_eq!(frame["type"], "result", "{path}: {frame}");
+    }
+}
+
+/// The next frame that settles a command: its result, or why there is none.
+async fn first_error_or_result<S>(ws: &mut S) -> serde_json::Value
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(msg) = ws.next().await {
+            if let Message::Text(text) = msg.expect("ws frame error") {
+                let frame: serde_json::Value = serde_json::from_str(&text).expect("invalid JSON");
+                if frame["type"] == "result" || frame["type"] == "error" {
+                    return frame;
+                }
+            }
+        }
+        panic!("the socket closed without settling the command");
+    })
+    .await
+    .expect("timed out waiting for the command to be settled")
+}

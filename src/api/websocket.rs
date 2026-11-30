@@ -13,9 +13,23 @@ use futures_util::{SinkExt, StreamExt};
 
 use super::handlers::AppState;
 use super::types::{WsClientMessage, WsServerMessage};
+use crate::error::ShellTunnelError;
 use crate::execution::{Command, OutputChunk, OutputSource};
 use crate::output::OutputDecoder;
 use crate::session::{BusySession, SessionId};
+
+/// The frame that answers an `execute` which did not produce a result: a
+/// refusal names itself, anything else is the server's failure.
+fn execution_error(error: &ShellTunnelError) -> WsServerMessage {
+    let code = match error {
+        ShellTunnelError::Refused(refusal) => refusal.code(),
+        _ => "EXECUTION_ERROR",
+    };
+    WsServerMessage::Error {
+        code: code.to_string(),
+        message: error.to_string(),
+    }
+}
 
 /// Turns a command's output chunks into the text a client is sent, keeping
 /// stdout and stderr apart.
@@ -249,10 +263,7 @@ async fn handle_socket(
                                 }
                             }
                             Ok(Err(e)) => {
-                                let err = WsServerMessage::Error {
-                                    code: "EXECUTION_ERROR".to_string(),
-                                    message: e.to_string(),
-                                };
+                                let err = execution_error(&e);
                                 if let Ok(json) = serde_json::to_string(&err) {
                                     let _ = sink.send(Message::Text(json.into())).await;
                                 }
@@ -269,10 +280,7 @@ async fn handle_socket(
                         }
                     }
                     Err(e) => {
-                        let err = WsServerMessage::Error {
-                            code: "EXECUTION_ERROR".to_string(),
-                            message: e.to_string(),
-                        };
+                        let err = execution_error(&e);
                         if let Ok(json) = serde_json::to_string(&err) {
                             let _ = sink.send(Message::Text(json.into())).await;
                         }
@@ -484,10 +492,7 @@ async fn handle_oneshot_socket(
                                 }
                             }
                             Ok(Err(e)) => {
-                                let err = WsServerMessage::Error {
-                                    code: "EXECUTION_ERROR".to_string(),
-                                    message: e.to_string(),
-                                };
+                                let err = execution_error(&e);
                                 if let Ok(json) = serde_json::to_string(&err) {
                                     let _ = sink.send(Message::Text(json.into())).await;
                                 }
@@ -504,10 +509,7 @@ async fn handle_oneshot_socket(
                         }
                     }
                     Err(e) => {
-                        let err = WsServerMessage::Error {
-                            code: "EXECUTION_ERROR".to_string(),
-                            message: e.to_string(),
-                        };
+                        let err = execution_error(&e);
                         if let Ok(json) = serde_json::to_string(&err) {
                             let _ = sink.send(Message::Text(json.into())).await;
                         }

@@ -5,6 +5,19 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 
 ## 0.34.0 — unreleased
 
+### Changed
+
+- **Empty commands, multi-line commands on Windows, commands holding a NUL and unusable working
+  directories are refused with `422`, and nothing runs.** This covers `execute`, a session's
+  execute, the WebSocket `execute` and `POST …/processes`. An empty command reported success. On
+  Windows `cmd /c` ran the first line of a command with several and reported success; line breaks
+  around a single line are still accepted. A `working_dir` that is missing, not a directory, or on
+  Unix cannot be entered answered `500`. Codes are in `docs/USAGE.md` §3. A caller that relied on
+  a multi-line command's first line running must send that line alone.
+
+- **Library (breaking).** `ShellTunnelError` and `execution::processes::ProcessError` each gain a
+  `Refused` variant, and the executor returns it for the requests above.
+
 ### Documentation
 
 - `docs/openapi.json` describes the error bodies the session, `execute` and action routes send:

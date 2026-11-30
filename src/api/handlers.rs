@@ -12,6 +12,7 @@ use super::types::{
     CreateSessionRequest, CreateSessionResponse, ErrorResponse, ExecuteCommandRequest,
     ExecuteCommandResponse, ListSessionsResponse, SessionStatusResponse, SessionSummary,
 };
+use crate::error::ShellTunnelError;
 use crate::execution::CommandExecutor;
 use crate::session::{SessionId, SessionState, SessionStore};
 
@@ -322,6 +323,22 @@ pub async fn delete_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// How `execute` answers when there is no result: a request that cannot be run
+/// as written is the caller's to fix (`422`, naming why), anything else is the
+/// server's failure.
+fn execution_failure(error: ShellTunnelError) -> (StatusCode, Json<ErrorResponse>) {
+    match error {
+        ShellTunnelError::Refused(refusal) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ErrorResponse::new(refusal.code(), refusal.to_string())),
+        ),
+        other => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse::internal_error(other.to_string())),
+        ),
+    }
+}
+
 /// Execute a command in a session.
 pub async fn execute_command(
     State(state): State<AppState>,
@@ -362,12 +379,7 @@ pub async fn execute_command(
         .executor
         .execute_in_session(&id, &cmd)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse::internal_error(e.to_string())),
-            )
-        })?;
+        .map_err(execution_failure)?;
 
     state
         .audit
@@ -400,12 +412,11 @@ pub async fn execute_oneshot(
     let cmd = req.to_command();
 
     // Execute directly without session (off the async runtime workers)
-    let result = state.executor.execute(&cmd).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse::internal_error(e.to_string())),
-        )
-    })?;
+    let result = state
+        .executor
+        .execute(&cmd)
+        .await
+        .map_err(execution_failure)?;
 
     state
         .audit
