@@ -363,8 +363,9 @@ ceiling 8 MiB).
 
 Both bounds are **clamped rather than refused**: a `timeout_secs` above 300 asks
 for as long as possible and gets 300, and `0` asks for the shortest timeout there
-is and gets 1 — not a deadline that has already passed. `timed_out` and
-`duration_ms` on the response say what actually happened either way. The same
+is and gets 1 — not a deadline that has already passed. The response says which
+limits the command ran under, `timeout_secs` and `max_output_bytes` (since 0.34.0),
+and `timed_out` and `duration_ms` say what happened. The same
 range applies to a `timeout_secs` sent over the WebSocket (*Streaming* below);
 one execute path enforces it for both.
 
@@ -428,7 +429,8 @@ by different layers, and the message is the same in both.
 
 ```json
 {"success":true,"exit_code":0,"output":"hello\n","stdout":"hello\n","stderr":"",
- "duration_ms":5,"timed_out":false,"total_bytes":6,"truncated":false}
+ "duration_ms":5,"timed_out":false,"total_bytes":6,"truncated":false,
+ "timeout_secs":30,"max_output_bytes":1048576}
 ```
 
 `output` is stdout and stderr together, in the order they arrived; `stdout` and
@@ -450,7 +452,7 @@ curl -X POST "$BASE/api/v1/execute" -H "Authorization: Bearer $KEY" \
   -d '{"command":"sort","stdin":"pear\napple\n"}'
 # {"success":true,"exit_code":0,"output":"apple\npear\n","stdout":"apple\npear\n",
 #  "stderr":"","duration_ms":24,"timed_out":false,"total_bytes":11,"truncated":false,
-#  "stdin_written":11}
+#  "stdin_written":11,"timeout_secs":30,"max_output_bytes":1048576}
 ```
 
 `stdin_written` is how much of the input the command's stdin accepted. It is
@@ -510,7 +512,7 @@ curl -X POST "$BASE/api/v1/execute" -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" \
   -d '{"command":"cat big.log","max_output_bytes":4096}'
 # {"success":true,"exit_code":0,"output":"…4096 bytes…","duration_ms":31,
-#  "timed_out":false,"total_bytes":65536,"truncated":true}
+#  "timed_out":false,"total_bytes":65536,"truncated":true,"max_output_bytes":4096,…}
 ```
 
 `truncated` is always present, including when `false`, so a complete answer
@@ -654,7 +656,7 @@ sending the same `Authorization` header. Messages are JSON, tagged by `type`:
 |---|---|
 | → server | `{"type":"execute","command":"...","timeout_secs":30,"stdin":"..."}` — `stdin` optional (since 0.32.0), as on `POST /api/v1/execute` |
 | ← server | `{"type":"output","data":"...","stream":"stdout","is_final":false}` — `stream` is `stdout` or `stderr` (since 0.31.0) |
-| ← server | `{"type":"result","success":true,"exit_code":0,"duration_ms":5,"timed_out":false,"total_bytes":6}` |
+| ← server | `{"type":"result","success":true,"exit_code":0,"duration_ms":5,"timed_out":false,"total_bytes":6,"timeout_secs":30}` — `timeout_secs` since 0.34.0 |
 | ← server | `{"type":"error","code":"...","message":"..."}` |
 | both | `{"type":"ping"}` / `{"type":"pong"}` |
 
@@ -1109,7 +1111,8 @@ curl -H "Authorization: Bearer $KEY" "$BASE/api/v1/actions"
 curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   "$BASE/api/v1/actions/tail-log" -d '{"params":{"lines":50,"service":"nginx"}}'
 # {"action":"tail-log","success":true,"exit_code":0,"output":"...","duration_ms":12,
-#  "timed_out":false,"total_bytes":4096,"truncated":false}
+#  "timed_out":false,"total_bytes":4096,"truncated":false,"timeout_secs":10,
+#  "max_output_bytes":1048576,…}
 ```
 
 The list shows only the actions this token may run, and never their argv — how an

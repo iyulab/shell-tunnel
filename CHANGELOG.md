@@ -5,6 +5,16 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 
 ## 0.34.0 — unreleased
 
+### Added
+
+- **A response says which limits a command ran under.** `execute` (one-shot and session) and a
+  named action's result carry `timeout_secs` and `max_output_bytes` — what was asked for, held to
+  the server's range, or the default — and the WebSocket `result` carries `timeout_secs`. A
+  request for more than the server gives was clamped with nothing in the answer to say so.
+
+- **Library (breaking).** `ExecuteCommandResponse` has two new fields and `from_result` takes the
+  command as well as the result; `WsServerMessage::Result` has a new field.
+
 ### Changed
 
 - **Empty commands, multi-line commands on Windows, commands holding a NUL and unusable working

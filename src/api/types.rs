@@ -205,10 +205,19 @@ pub struct ExecuteCommandResponse {
     /// the command's own, not replacements for ones that were lost.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_encoding: Option<String>,
+    /// The deadline the command ran under, in seconds: the one asked for, held
+    /// to the server's range, or the default.
+    pub timeout_secs: u64,
+    /// The cap on carried output the command ran under, in bytes, by the same
+    /// rule.
+    pub max_output_bytes: u64,
 }
 
 impl ExecuteCommandResponse {
-    pub fn from_result(result: &crate::execution::ExecutionResult) -> Self {
+    pub fn from_result(
+        result: &crate::execution::ExecutionResult,
+        command: &crate::execution::Command,
+    ) -> Self {
         // Each stream is decoded from its own bytes — the result keeps them
         // apart — so the split text is read the same way the merged text was.
         let stdout = crate::output::decode_output(&result.stdout);
@@ -226,6 +235,8 @@ impl ExecuteCommandResponse {
             truncated: result.truncated,
             stdin_written: result.stdin_written,
             output_encoding: code_page.map(|page| format!("cp{page}")),
+            timeout_secs: command.effective_timeout().as_secs(),
+            max_output_bytes: command.effective_max_output_bytes(),
         }
     }
 }
@@ -344,6 +355,10 @@ pub enum WsServerMessage {
         /// the `execute` message carried `stdin`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stdin_written: Option<u64>,
+        /// The deadline the command ran under, in seconds. Optional when read,
+        /// so a consumer built on this type still accepts an older server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
     },
     /// Error message.
     Error {

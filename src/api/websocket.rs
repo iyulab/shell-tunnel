@@ -257,6 +257,7 @@ async fn handle_socket(
                                     timed_out: result.timed_out,
                                     total_bytes: result.total_bytes,
                                     stdin_written: result.stdin_written,
+                                    timeout_secs: Some(cmd.effective_timeout().as_secs()),
                                 };
                                 if let Ok(json) = serde_json::to_string(&result_msg) {
                                     let _ = sink.send(Message::Text(json.into())).await;
@@ -486,6 +487,7 @@ async fn handle_oneshot_socket(
                                     timed_out: result.timed_out,
                                     total_bytes: result.total_bytes,
                                     stdin_written: result.stdin_written,
+                                    timeout_secs: Some(cmd.effective_timeout().as_secs()),
                                 };
                                 if let Ok(json) = serde_json::to_string(&result_msg) {
                                     let _ = sink.send(Message::Text(json.into())).await;

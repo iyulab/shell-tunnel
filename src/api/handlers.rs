@@ -400,7 +400,7 @@ pub async fn execute_command(
         })
         .ok();
 
-    Ok(Json(ExecuteCommandResponse::from_result(&result)))
+    Ok(Json(ExecuteCommandResponse::from_result(&result, &cmd)))
 }
 
 /// Execute a command without session (one-shot).
@@ -429,7 +429,7 @@ pub async fn execute_oneshot(
         ))
         .await;
 
-    Ok(Json(ExecuteCommandResponse::from_result(&result)))
+    Ok(Json(ExecuteCommandResponse::from_result(&result, &cmd)))
 }
 
 #[cfg(test)]

@@ -165,6 +165,15 @@ impl Command {
             .clamp(super::executor::MIN_TIMEOUT, super::executor::MAX_TIMEOUT)
     }
 
+    /// The output cap this command will actually run under, in bytes: the one
+    /// asked for, held to the server's ceiling, or the default. Computed here
+    /// alone for the reason [`effective_timeout`](Self::effective_timeout) is.
+    pub fn effective_max_output_bytes(&self) -> u64 {
+        self.max_output_bytes
+            .unwrap_or(super::executor::DEFAULT_MAX_OUTPUT_BYTES)
+            .min(super::executor::MAX_OUTPUT_BYTES_CEILING)
+    }
+
     /// Refuse a shell command line that would not run as written. An argv
     /// command involves no shell and is not judged.
     pub(crate) fn check_command_line(&self) -> Result<(), Refusal> {

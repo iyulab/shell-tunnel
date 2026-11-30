@@ -177,6 +177,6 @@ pub async fn run_action(
 
     Ok(Json(RunActionResponse {
         action: action.id().to_string(),
-        result: ExecuteCommandResponse::from_result(&result),
+        result: ExecuteCommandResponse::from_result(&result, &command),
     }))
 }

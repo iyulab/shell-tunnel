@@ -1,5 +1,6 @@
 //! A request the server cannot carry out as written is refused before anything
-//! runs, on every route that takes a command line.
+//! runs, on every route that takes a command line — and a request it does run
+//! says which limits it ran under.
 
 mod common;
 
@@ -175,6 +176,44 @@ async fn a_unix_shell_runs_every_line() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["stdout"], "one\ntwo\n", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_names_the_limits_the_command_ran_under() {
+    let state = AppState::new();
+
+    // Nothing asked for: the defaults.
+    let (_, body) = call(
+        &state,
+        Method::POST,
+        "/api/v1/execute",
+        json!({"command": "echo one"}),
+    )
+    .await;
+    assert_eq!(body["timeout_secs"], 30, "{body}");
+    assert_eq!(body["max_output_bytes"], 1024 * 1024, "{body}");
+
+    // More than the server gives: what it gives instead.
+    let (_, body) = call(
+        &state,
+        Method::POST,
+        "/api/v1/execute",
+        json!({"command": "echo one", "timeout_secs": 9999, "max_output_bytes": u64::MAX}),
+    )
+    .await;
+    assert_eq!(body["timeout_secs"], 300, "{body}");
+    assert_eq!(body["max_output_bytes"], 8 * 1024 * 1024, "{body}");
+
+    // Less than the floor, and an amount taken as asked.
+    let (_, body) = call(
+        &state,
+        Method::POST,
+        "/api/v1/execute",
+        json!({"command": "echo one", "timeout_secs": 0, "max_output_bytes": 2}),
+    )
+    .await;
+    assert_eq!(body["timeout_secs"], 1, "{body}");
+    assert_eq!(body["max_output_bytes"], 2, "{body}");
 }
 
 /// Nothing ran, so the trail has nothing to say about it.

@@ -491,6 +491,7 @@ async fn ws_refuses_a_command_it_cannot_run_as_written() {
         .expect("send failed");
         let frame = first_error_or_result(&mut ws).await;
         assert_eq!(frame["type"], "result", "{path}: {frame}");
+        assert_eq!(frame["timeout_secs"], 30, "{path}: {frame}");
     }
 }
 

@@ -217,10 +217,7 @@ fn run_command_streaming(
     let mut err_pipe = child.stderr.take().map(PipeDrain::new);
 
     // Non-blocking control loop.
-    let cap = command
-        .max_output_bytes
-        .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
-        .min(MAX_OUTPUT_BYTES_CEILING);
+    let cap = command.effective_max_output_bytes();
     let mut kept = Kept::default();
     let mut total_bytes: u64 = 0;
     let mut exit_status = None;

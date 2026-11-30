@@ -2955,7 +2955,9 @@
           "duration_ms",
           "timed_out",
           "total_bytes",
-          "truncated"
+          "truncated",
+          "timeout_secs",
+          "max_output_bytes"
         ],
         "properties": {
           "output": {
@@ -3005,6 +3007,16 @@
           "truncated": {
             "type": "boolean",
             "description": "Whether `output` is a prefix of what the command produced. Always present, including when false, so completeness is never inferred from a missing field."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The deadline the command ran under, in seconds: the one asked for held to 1-300, or the default. Since 0.34.0."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The cap on carried output the command ran under, in bytes: the one asked for held to the ceiling, or the default. Since 0.34.0."
           }
         }
       },
@@ -3449,6 +3461,11 @@
                 "type": "integer",
                 "format": "int64",
                 "description": "Bytes of `stdin` the command's stdin accepted; present only when the `execute` message carried `stdin`. Since 0.32.0."
+              },
+              "timeout_secs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The deadline the command ran under, in seconds. Since 0.34.0."
               }
             }
           },
