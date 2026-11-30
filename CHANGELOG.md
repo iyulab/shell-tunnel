@@ -3,6 +3,18 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## 0.33.1 — unreleased
+
+### Fixed
+
+- **Windows: commands no longer inherit the server's sockets.** Every process a command started
+  was handed the server's listening socket and open connections. While such a process lived — one
+  left running on purpose, for instance — a connection the server closed was not seen to close by
+  the other side, and after the server exited its port stayed bound, so a restart on the same
+  port failed. Fixed by updating `mio` to 1.2.5, which creates sockets non-inheritable. The
+  release binaries carry it; a project that builds this crate as a library gets it by updating
+  `mio` in its own lockfile.
+
 ## 0.33.0 — 2026-11-16
 
 ### Added
