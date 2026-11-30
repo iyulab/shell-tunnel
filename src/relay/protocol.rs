@@ -5,10 +5,11 @@
 //! behind NAT reachable without any inbound firewall change.
 //!
 //! Scope discipline: the relay decides only whether a device may attach and
-//! where its traffic goes. It never inspects or stores the `Authorization`
-//! header of proxied requests — capability tokens stay end-to-end between the
-//! client and the device, so attaching a relay does not widen the trust
-//! boundary.
+//! where its traffic goes. It does not inspect or store the `Authorization`
+//! header of proxied requests; the device is what judges the token. That is the
+//! relay's behaviour, not a confidentiality guarantee: a caller's TLS ends at
+//! the relay, so a relay is inside the trust boundary of every request it
+//! carries.
 
 use serde::{Deserialize, Serialize};
 

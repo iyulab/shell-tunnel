@@ -9,8 +9,10 @@
 //!
 //! What the relay deliberately does *not* do: interpret capability tokens.
 //! Enrollment decides which devices may attach; the capability token in each
-//! proxied request stays end-to-end between client and device. The relay is a
-//! router, not a second security boundary.
+//! proxied request is forwarded to the device, which alone decides what it
+//! allows. The relay is a router, not a second security boundary — and not a
+//! blind one: a caller's TLS ends here, so the relay and whoever runs it see
+//! those tokens and everything else that passes through.
 
 #[cfg(feature = "relay-client")]
 pub mod client;
@@ -713,8 +715,9 @@ where
 /// List the devices currently attached.
 ///
 /// Authenticated with the enrolment token, because the answer is only useful to
-/// whoever operates this relay — and anyone holding that token could attach a
-/// device anyway, so listing them reveals nothing new.
+/// whoever operates this relay — and the holder of that token can already do far
+/// more than list: it can attach under any device's name and receive that
+/// device's requests.
 async fn devices_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
     let presented = headers
         .get(axum::http::header::AUTHORIZATION)

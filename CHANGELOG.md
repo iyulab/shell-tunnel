@@ -31,6 +31,14 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 - **A request whose body does not arrive is given up on** 120 seconds after its header, the
   relay's own limit on an exchange. The device waited for it without limit.
 
+### Documentation
+
+- `docs/USAGE.md` «Trust model» now says what the shared enrol token allows: its holder can
+  attach under the name of a device that is already attached, receive that device's requests —
+  `Authorization` header included — and the device it replaced stops. `connect` takes the same
+  token. The relay forwards the header without reading it, but the relay and whoever runs it see
+  it; the previous wording read as though they could not.
+
 ## 0.33.0 — 2026-11-16
 
 ### Added

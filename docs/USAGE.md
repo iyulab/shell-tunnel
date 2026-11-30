@@ -2069,12 +2069,25 @@ has no copy of and could not check. The one header the relay does read is the
 rather than a device key; that is the relay authenticating a request *to itself*,
 not looking at one passing *through* it.
 
+**That is how the relay behaves, not something it is unable to do.** A caller's TLS
+ends at the relay (or at the proxy in front of it), so the relay process — and
+whoever runs it — handles device keys, commands and their output in the clear. Using
+a relay means trusting it and its operator with everything that passes through.
+
 Neither secret travels in a URL, so nothing leaks into the access logs of a proxy
 in front of the relay.
 
 **Single-tenant.** All devices share one enrol token, so anyone holding it can
 attach connections for any device on that relay. Run a relay for devices you
 own; it does not isolate tenants from each other.
+
+What that allows, concretely: a holder of the token can attach **under the name of
+a device that is already attached**. From then on requests for that name go to the
+newcomer, with the callers' `Authorization` headers on them, and the device that
+held the name stops with exit status 3, which the service recipes do not restart
+([Surviving a reboot](#surviving-a-reboot)). `connect` takes the same token, so
+everyone you let run it can do this to any device. Treat the enrol token as
+equivalent to every device key on the relay, and replace it if it leaks.
 
 ### Rate limiting on the relay
 
