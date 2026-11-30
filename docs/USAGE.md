@@ -2044,6 +2044,8 @@ since 0.33.1 the device ends its side too: a data connection still waiting for a
 request is closed when the attachment that opened it ends. Before, it stayed open
 until the process ended, and a device that kept reattaching could exhaust its
 file descriptors and answer `503 no data connection available` until restarted.
+Likewise a request whose body has not arrived 120 s after its header — the relay's
+own limit on an exchange — is given up on.
 
 Chunk size is not a tuning knob for this. There is no per-chunk
 acknowledgement and no window: a bigger chunk is one bigger frame. `chunk_size`

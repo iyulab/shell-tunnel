@@ -28,6 +28,9 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   ends when the attachment that opened it ends. A request already being served is not affected,
   and neither is a connection already carrying a WebSocket.
 
+- **A request whose body does not arrive is given up on** 120 seconds after its header, the
+  relay's own limit on an exchange. The device waited for it without limit.
+
 ## 0.33.0 — 2026-11-16
 
 ### Added

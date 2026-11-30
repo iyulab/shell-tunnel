@@ -57,12 +57,18 @@ const RELAY_SILENCE_LIMIT: Duration = super::HEARTBEAT_TIMEOUT;
 pub(crate) struct Liveness {
     pub(crate) heartbeat: Duration,
     pub(crate) silence_limit: Duration,
+    /// How long a data connection that has delivered a request header may take
+    /// to deliver the body behind it.
+    pub(crate) body_limit: Duration,
 }
 
 impl Liveness {
     pub(crate) const DEFAULT: Liveness = Liveness {
         heartbeat: HEARTBEAT_INTERVAL,
         silence_limit: RELAY_SILENCE_LIMIT,
+        // The relay's own limit on the whole exchange: a body still arriving
+        // after it belongs to a request the caller has been answered about.
+        body_limit: super::proxy::REQUEST_TIMEOUT,
     };
 }
 
@@ -547,7 +553,7 @@ pub(crate) async fn attach_paced(
                                 device_id.clone(),
                                 attach_id.clone(),
                                 streams,
-                                liveness.silence_limit,
+                                liveness,
                                 attachment.subscribe(),
                             );
                         }
@@ -751,17 +757,12 @@ fn spawn_data_connection(
     device_id: String,
     attach_id: Option<String>,
     streams: bool,
-    dial_deadline: Duration,
+    liveness: Liveness,
     attachment: tokio::sync::watch::Receiver<()>,
 ) {
     tokio::spawn(async move {
         let served = serve_one(
-            &config,
-            &device_id,
-            attach_id,
-            streams,
-            dial_deadline,
-            attachment,
+            &config, &device_id, attach_id, streams, liveness, attachment,
         );
         if let Err(e) = served.await {
             tracing::debug!(target: "relay-client", "data connection ended: {e}");
@@ -878,10 +879,11 @@ async fn serve_one(
     device_id: &str,
     attach_id: Option<String>,
     streams: bool,
-    dial_deadline: Duration,
+    liveness: Liveness,
     mut attachment: tokio::sync::watch::Receiver<()>,
 ) -> Result<()> {
-    let mut conn = match open_data_connection(config, device_id, attach_id, dial_deadline).await {
+    let opened = open_data_connection(config, device_id, attach_id, liveness.silence_limit).await;
+    let mut conn = match opened {
         Ok(conn) => conn,
         Err(failure) => {
             // Said here, not returned: `spawn_data_connection` would add its
@@ -932,7 +934,15 @@ async fn serve_one(
     // reaching here should be large enough to fail the read. Correctness that
     // rests on an upstream limit is not a contract, and the cost of not relying
     // on it is one match arm.
-    let body = match conn.next().await {
+    let arriving = tokio::time::timeout(liveness.body_limit, conn.next())
+        .await
+        .map_err(|_| {
+            ShellTunnelError::Tunnel(format!(
+                "the request body did not arrive within {:?}",
+                liveness.body_limit
+            ))
+        })?;
+    let body = match arriving {
         Some(Ok(Message::Binary(bytes))) => bytes.to_vec(),
         // No body frame at all: a GET, or the relay closed an idle connection.
         None | Some(Ok(Message::Close(_))) => Vec::new(),
@@ -2977,6 +2987,7 @@ mod tests {
     const FAST: Liveness = Liveness {
         heartbeat: Duration::from_millis(100),
         silence_limit: Duration::from_millis(2000),
+        body_limit: Duration::from_millis(500),
     };
 
     #[tokio::test]
@@ -3127,6 +3138,8 @@ mod tests {
         Silent,
         /// A whole request.
         Request,
+        /// A request header, and never the body behind it.
+        HeaderOnly,
     }
 
     /// A relay that enrolls the device, asks it for `count` data connections
@@ -3279,6 +3292,27 @@ mod tests {
             seen = observed => seen,
         };
         assert_eq!(times(&seen, DataSeen::Closed), 0, "{seen:?}");
+    }
+
+    /// A path that dies between a request's header and its body leaves the same
+    /// connection waiting, with the request already begun.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_whose_body_never_arrives_is_given_up_on() {
+        let identity = super::super::direct::DirectIdentity::generate().unwrap();
+        let (url, mut rx) = pooling_relay(1, true, OnData::HeaderOnly).await;
+        let config = config(&url);
+        let mut none = None;
+        let attached = attach_paced(&config, &identity, &mut none, FAST);
+        let observed = async {
+            let mut seen = Vec::new();
+            until(&mut rx, &mut seen, DataSeen::Closed, 1).await;
+            seen
+        };
+        let seen = tokio::select! {
+            ended = attached => panic!("the attachment ended: {ended:?}"),
+            seen = observed => seen,
+        };
+        assert_eq!(times(&seen, DataSeen::Answered(200)), 0, "{seen:?}");
     }
 
     /// Ending an attachment ends the waiting, not the work: a request that has
