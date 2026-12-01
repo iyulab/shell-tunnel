@@ -33,14 +33,19 @@ use crate::security::{
 /// Cross-Origin Resource Sharing (CORS) configuration.
 ///
 /// CORS is a browser-enforced mechanism; non-browser clients (`curl`, SDKs)
-/// ignore it entirely. shell-tunnel therefore emits **no** permissive CORS headers
-/// by default: this blocks a malicious web page from reading responses cross-origin
-/// and, because the JSON execute endpoints require a preflight, from issuing the
-/// request at all — with zero impact on the intended non-browser consumers.
+/// ignore it entirely. shell-tunnel emits **no** permissive CORS headers by
+/// default, which keeps a web page of another origin from reading responses and
+/// from sending anything the browser asks permission for first.
 ///
-/// Note: CORS does **not** defend against DNS-rebinding (the attacker's host is
-/// rebound to `127.0.0.1`, making the request same-origin); that requires
-/// Host-header validation and is tracked separately.
+/// That is not everything a page can send. A browser opens a WebSocket to any
+/// origin, and sends some POSTs, without asking. With authentication off those
+/// would be obeyed, so such a server refuses a request whose `Origin` is not its
+/// own — see `origin_check_middleware`. With authentication on, the key decides:
+/// a page cannot attach one to a request it was not given permission to make.
+///
+/// Note: neither defends against DNS rebinding (the attacker's name is resolved
+/// to `127.0.0.1`, making the request same-origin); that is what
+/// [`SecurityConfig::allowed_hosts`] checks.
 #[derive(Debug, Clone, Default)]
 pub struct CorsConfig {
     /// Allow any origin/method/header (restores the permissive `Any` behavior).
@@ -864,6 +869,111 @@ async fn host_check_middleware(
     ))
 }
 
+/// What the origin check needs: the trail, and how often to write to it.
+struct OriginCheck {
+    audit: Arc<crate::audit::AuditSink>,
+    /// One entry a minute with a count of the rest, for the reason
+    /// `HOST_REFUSALS` gives: anything that can reach the server could
+    /// otherwise fill the trail for free.
+    refusals: crate::relay::throttle::Throttle,
+}
+
+/// Refuse a request a browser says it is making for somewhere else.
+///
+/// Installed where authentication is off and no origin was allowed. A browser
+/// names the page's origin in `Origin` on a WebSocket and on a cross-origin
+/// POST. On the GET behind an image, a frame or a link it names none, and says
+/// in `Sec-Fetch-Site` — which current browsers send to loopback addresses and
+/// over HTTPS — whether the request comes from the same origin. A program that
+/// is not a browser normally sends neither.
+async fn origin_check_middleware(
+    State(check): State<Arc<OriginCheck>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, String)> {
+    let Some((kind, value)) = made_elsewhere(request.headers()) else {
+        return Ok(next.run(request).await);
+    };
+
+    // The caller's text, bounded before it goes anywhere.
+    let shown: String = value.chars().take(64).collect();
+    tracing::debug!(%kind, value = %shown, "request refused: made for another origin");
+    if let crate::relay::throttle::Report::Now { suppressed } =
+        check.refusals.admit_now("origin-not-allowed")
+    {
+        check
+            .audit
+            .record_async(
+                crate::audit::AuditEvent::new("denied")
+                    .with_client_opt(
+                        request
+                            .extensions()
+                            .get::<ClientAddr>()
+                            .map(|addr| addr.0.clone()),
+                    )
+                    .with_route(format!(
+                        "{} {}",
+                        request.method(),
+                        request.uri().path().chars().take(256).collect::<String>()
+                    ))
+                    .with_denial(
+                        403,
+                        format!(
+                            "{kind}:{shown}{}",
+                            crate::relay::throttle::repeats_note(suppressed)
+                        ),
+                    ),
+            )
+            .await;
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        format!(
+            "{kind}: {shown}. This server has authentication off, so it does not obey requests a browser makes for another origin; start it with --require-auth and send the key, or with --cors-allow-any to obey any page\n"
+        ),
+    ))
+}
+
+/// What in `headers` says a browser is making the request for another origin:
+/// the header's kind of refusal, and its value.
+fn made_elsewhere(headers: &axum::http::HeaderMap) -> Option<(&'static str, String)> {
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .map(|value| value.to_str().unwrap_or("(unreadable)"))
+    };
+    if let Some(origin) = text("origin") {
+        if !text("host").is_some_and(|host| is_own_origin(origin, host)) {
+            return Some(("origin-not-allowed", origin.to_string()));
+        }
+    }
+    // `none`: the person typed the address or followed their own bookmark.
+    text("sec-fetch-site")
+        .filter(|site| !matches!(*site, "same-origin" | "none"))
+        .map(|site| ("fetch-site-not-allowed", site.to_string()))
+}
+
+/// Whether `origin`, as a browser names a page's, is the server addressed as
+/// `host`: the same name and the same port, an absent port standing for the one
+/// the origin's scheme implies.
+fn is_own_origin(origin: &str, host: &str) -> bool {
+    let (default_port, authority) = match origin.split_once("://") {
+        Some(("http", authority)) => (80, authority),
+        Some(("https", authority)) => (443, authority),
+        // `null`, a file, an extension: not a page this server served.
+        _ => return false,
+    };
+    let split = |authority: &str| -> Option<(String, u16)> {
+        let (name, port) = match authority.rsplit_once(':') {
+            // A bare IPv6 address has colons and no port after its bracket.
+            Some((name, port)) if !port.contains(']') => (name, port.parse().ok()?),
+            _ => (authority, default_port),
+        };
+        Some((name.to_ascii_lowercase(), port))
+    };
+    matches!((split(authority), split(host)), (Some(a), Some(b)) if a == b)
+}
+
 /// Headers a reverse proxy adds, in the order operators are likeliest to meet.
 ///
 /// `Forwarded` is the standardised one; the two `X-` names predate it and are
@@ -986,6 +1096,20 @@ pub fn create_secure_router(
                 state.audit.is_enabled(),
             ),
             proxy_evidence_middleware,
+        ));
+    }
+
+    // Where there is no key to ask for, the page's own origin is what is left
+    // to ask about.
+    if !auth_store.is_enabled() && !security.cors.allow_any {
+        router = router.layer(middleware::from_fn_with_state(
+            Arc::new(OriginCheck {
+                audit: Arc::clone(&state.audit),
+                refusals: crate::relay::throttle::Throttle::new(
+                    crate::relay::throttle::REPORT_INTERVAL,
+                ),
+            }),
+            origin_check_middleware,
         ));
     }
 

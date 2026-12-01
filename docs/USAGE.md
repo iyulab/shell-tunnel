@@ -73,6 +73,11 @@ shell-tunnel --require-auth       # generates a key and prints it on stdout
 shell-tunnel -k my-key --preset operator
 ```
 
+Without authentication every program on this machine can run commands through it. A web
+browser is one of those programs and acts for the pages open in it; since 0.34.0 what a
+page of another origin asks for is refused
+([§4](#web-pages-of-other-origins)).
+
 ### Public URL through a tunnel
 
 ```bash
@@ -1267,7 +1272,7 @@ an update waits for it (§2).
 |---|---|
 | the service's own status | it answered; everything below is this server's |
 | `401` | no key in `X-Shell-Tunnel-Key`, or one this server does not know |
-| `403` | the key holds neither `expose:<name>` nor `expose:*` |
+| `403` | the key holds neither `expose:<name>` nor `expose:*`. With authentication off, instead: a browser made the request for another origin — a link or a redirect from another site into the service included (`origin-not-allowed` / `fetch-site-not-allowed`, [§4](#web-pages-of-other-origins), since 0.34.0) |
 | `404` `expose-not-found` | nothing is exposed under that name |
 | `502` `expose-upstream-unreachable` | nothing accepted a connection at the service's address within 10 s — it is not running, or not on that port |
 | `502` `expose-upstream-bad-answer` | the service closed the connection before answering, or answered with something that is not HTTP/1.1 |
@@ -1417,13 +1422,38 @@ with its own:
 There is no flag for these: a scoped key is a secret, and the config file — readable by
 whoever you allow — is where it belongs.
 
+### Web pages of other origins
+
+A browser on the same machine can send requests to a loopback server on a page's
+behalf, and it does not ask first before opening a WebSocket, sending some POSTs, or
+making the GET behind an image, a frame or a link. **With authentication off, two
+kinds of request are refused with `403`** (since 0.34.0):
+
+- one whose `Origin` header is not the server's own — the same name and port as the
+  request's `Host`;
+- one whose `Sec-Fetch-Site` header says it comes from elsewhere (`cross-site` or
+  `same-site`). A browser sends this, and often no `Origin`, on the GET behind an
+  image or a link; a link on another site pointing at this server is refused too.
+  Typing the address or using a bookmark is not.
+
+`curl`, SDKs and other programs that send neither header are not affected. A browser
+that sends neither on a GET is not covered. Before 0.34.0 there was no such check:
+**on an earlier version, run with `--require-auth` (or `-k`)**.
+
+With authentication on there is no such check: the key decides, and a page of another
+origin cannot attach it without the browser asking permission, which is refused.
+`--cors-allow-any` turns the check off together with the rest of that protection. A
+browser interface served from another origin that relied on an unauthenticated server
+needs one of the two. So does one behind a reverse proxy that rewrites `Host` in front
+of such a server: the page's `Origin` names the proxy and no longer matches.
+
 ### Host checking
 
-A loopback-bound server answers only to `localhost`, `127.0.0.1`, and `::1`. This
-is the one attack CORS cannot stop: a page can have its own name resolved to
-`127.0.0.1` (DNS rebinding), which makes the request same-origin, but the `Host`
-header still carries the attacker's name. Anything else is refused with a message
-naming the host and the `--allow-host` that would permit it.
+A loopback-bound server answers only to `localhost`, `127.0.0.1`, and `::1`. A page
+can have its own name resolved to `127.0.0.1` (DNS rebinding), which makes the
+request same-origin, but the `Host` header still carries the attacker's name.
+Anything else is refused with a message naming the host and the `--allow-host` that
+would permit it.
 
 The check applies only where that threat exists. A server bound to a public
 address, or published through a tunnel or relay, is deliberately reachable under
@@ -1601,7 +1631,7 @@ capability token is the access control — withhold `exec` to deny execution.
 | `kind` | Recorded when | Notable fields |
 |---|---|---|
 | `execute` | a command ran | `command`, `exit_code`, `timed_out`, `duration_ms`, `session_id` (if not one-shot), `output_bytes` (**only** when the output was capped — see below), `bytes` (**only** when the request carried `stdin`: how much its stdin accepted — never the input itself) |
-| `denied` | a request was refused by the host check (`--allow-host`, §4), by the authentication layer, by the server's own body ceiling, or by the actions route before anything ran | `status`, `reason` (`host-not-allowed:<host>` — the `Host` the request named, bounded to 64 characters, at most one entry a minute with `(N more like it since the last report)` appended, because this refusal costs a caller nothing and an entry each would let it fill the trail; `missing-token`, `invalid-token`, `body-over-ceiling`, `missing-capability:action:<id>`, `missing-capability:expose:<name>`, `unknown-action:<id>`, `invalid-param:<name>`, `malformed-body`, …) |
+| `denied` | a request was refused by the host check (`--allow-host`, §4), by the check on web pages of other origins (§4), by the authentication layer, by the server's own body ceiling, or by the actions route before anything ran | `status`, `reason` (`host-not-allowed:<host>` — the `Host` the request named, bounded to 64 characters, at most one entry a minute with `(N more like it since the last report)` appended, because this refusal costs a caller nothing and an entry each would let it fill the trail; `origin-not-allowed:<origin>` and `fetch-site-not-allowed:<site>` — bounded and counted the same way; `missing-token`, `invalid-token`, `body-over-ceiling`, `missing-capability:action:<id>`, `missing-capability:expose:<name>`, `unknown-action:<id>`, `invalid-param:<name>`, `malformed-body`, …) |
 | `expose` | a request for an exposed service was answered, or could not be ([§3.4](#34-exposed-services)) | `expose` (the name), `route` (method and path, never the query), `status` (the service's, or this server's `404`/`502`/`504`), `bytes` (of the answer's body as delivered), `duration_ms` (until the body ended) |
 | `action` | a named action ran | `action`, `params` (the values as accepted — each one the definition allowed), `command` (the argv that ran, rendered), `exit_code`, `timed_out`, `duration_ms`, `output_bytes` (as for `execute`) |
 | `fs.read` | a file's content was returned by `GET …/fs/file` — the whole file or a `Range` of it | `file` (the canonical path that was read), `bytes` (what the response carried), `status` (`200` whole, `206` range) |
@@ -2245,7 +2275,7 @@ is involved to spend anything further.
 | `--preset <NAME>` | `operator` / `file-write` / `file-read` / `full-control` | full-control; `operator` when reachable |
 | `--no-rate-limit` | Disable rate limiting. Responses then carry no `X-RateLimit-*` headers — there is no budget to report | `false` |
 | `--kill-orphans` | Kill whatever a command leaves running when the command ends (§3) | `false` |
-| `--cors-allow-any` | Allow any CORS origin | `false` |
+| `--cors-allow-any` | Allow any CORS origin, and, with authentication off, obey web pages of any origin ([§4](#web-pages-of-other-origins)) | `false` |
 | `--tunnel` | Publish via a Cloudflare quick tunnel | `false` |
 | `--tunnel-command <C>` | Publish by running your own tunnel client | - |
 | `--relay <URL>` | Attach to a relay (needs `--enroll-token`) | - |
@@ -2392,6 +2422,7 @@ startup rather than serving local-only.
 | `connect and relay cannot be used together` | `shell-tunnel connect` and `shell-tunnel relay` are separate modes, and the second was given as a bare word | run one or the other |
 | `A publicly reachable server writes an audit trail, and its default location (shell-tunnel-audit.jsonl) resolves inside --fs-root` | the working directory (where the default audit log lands) sits inside `--fs-root`, and no `--audit-log` was given | pass `--audit-log` with a path outside the fs root, or point `--fs-root` elsewhere |
 | `A publicly reachable server writes an audit trail, and its default location (shell-tunnel-audit.jsonl) cannot be created` | the working directory is not writable — a read-only service directory, a share, a protected install location | start the server somewhere writable, or pass `--audit-log` with a path elsewhere |
+| `403 origin-not-allowed: …` or `403 fetch-site-not-allowed: …` | authentication is off and a browser made the request for another origin ([§4](#web-pages-of-other-origins)) | for a browser interface, start with `--require-auth` and send the key, or accept any page with `--cors-allow-any` |
 | `relay refused this connection: HTTP 429` | the relay is rate limiting this device's **address**, not rejecting the device | transient — the device keeps retrying and attaches once the address is under the limit. If it persists, something else on this outbound address is spending the relay's per-address budget: raise the relay's limit, or give the device an address of its own |
 | `could not open a data connection to the relay: the relay answered HTTP 429 …` (device log, `WARN`) | same cause, on a replacement data connection: the device stays attached but cannot refill its pool, so callers get `503` | same remedy. Before 0.25.0 a caller sharing the device's address caused this with nothing but its own upload, and the line was `debug` only |
 | `could not open a data connection to the relay: <reason>. Requests to this device answer 503 while none is waiting` (device log, `WARN`) | a replacement data connection failed for the reason named — `could not connect`, `the TLS handshake failed`, `the relay refused the upgrade: HTTP <status>`, `the handshake failed`, `no answer from the relay within <time>`. The device stays attached but cannot refill its pool, so callers get `503 no data connection available`. Said once per distinct reason a minute, with `(N more like it since the last report)` | fix what the reason names. Before this release every reason but `429` was `debug` only, so a device could answer `503` for as long as the cause lasted while its log said it was attached |

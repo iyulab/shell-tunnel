@@ -101,7 +101,8 @@ pub struct Args {
     /// to outlive the request, and turning that off by default would break it
     /// silently. See `src/process.rs`.
     pub kill_orphans: bool,
-    /// Allow any CORS origin (permissive; opt-in for browser UIs).
+    /// Allow any CORS origin (permissive; opt-in for browser UIs). With
+    /// authentication off it also turns off the refusal of other origins.
     pub cors_allow_any: bool,
     /// Log level (error, warn, info, debug, trace).
     pub log_level: Option<String>,
@@ -521,7 +522,10 @@ OPTIONS:
         --kill-orphans      Kill anything a command leaves running when the
                             command ends. Off by default, because a daemon
                             started on purpose is meant to outlive the request
-        --cors-allow-any    Allow any CORS origin (opt-in; for browser UIs)
+        --cors-allow-any    Allow any CORS origin (opt-in; for browser UIs).
+                            With authentication off this also lets any web page
+                            run commands; without it such a server refuses
+                            pages of other origins
         --fs-root <PATH>    Confine the file API to this directory. Without it
                             the API reaches everything this account can
         --actions <FILE>    Serve the named actions defined in this JSON file.

@@ -627,7 +627,9 @@ pub struct ResolvedToken {
 /// address) determines the posture, and the posture determines the security defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Posture {
-    /// Reachable only from this machine. No reason to narrow the defaults.
+    /// Bound to loopback: reachable by programs on this machine, a browser's
+    /// pages among them (see the router's origin check). The defaults are not
+    /// narrowed.
     Local,
     /// Reachable from other machines — one or more of: tunnel, relay, or non-loopback bind.
     Exposed,

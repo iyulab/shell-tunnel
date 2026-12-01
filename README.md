@@ -20,7 +20,7 @@ a terminal.
 ```bash
 cargo install shell-tunnel      # or grab a release binary, below
 
-shell-tunnel                    # listens on 127.0.0.1:3000, no auth, local only
+shell-tunnel                    # listens on 127.0.0.1:3000, no auth: any local program can use it
 ```
 
 From another terminal:

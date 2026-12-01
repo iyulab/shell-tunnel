@@ -5,6 +5,21 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 
 ## 0.34.0 — unreleased
 
+### Security
+
+- **A server with authentication off refuses requests a browser makes for another origin.** A
+  browser opens a WebSocket to another origin, and sends some POSTs, without asking first, and
+  the server did not look at who was asking: a request naming a web page's origin could run
+  commands over the WebSocket, run named actions — with parameters, sent as `text/plain` — and
+  create sessions. A request whose `Origin` is not the server's own, or whose `Sec-Fetch-Site`
+  says it comes from elsewhere (the GET behind an image or a link names no origin), is now
+  refused with `403` and recorded. This affects servers without authentication — the default for
+  a loopback-bound server; one reached through a tunnel, a relay or a non-loopback address
+  always required a key. On earlier versions, run with `--require-auth`. A browser interface on
+  another origin that used an unauthenticated server needs `--require-auth` with the key, or
+  `--cors-allow-any`; so do a link on another site that opens such a server, and a browser
+  interface behind a reverse proxy that rewrites `Host` in front of one.
+
 ### Added
 
 - **A response says which limits a command ran under.** `execute` (one-shot and session) and a

@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Shell-Tunnel API",
-    "description": "Ultra-lightweight remote shell gateway. Provides a cross-platform REST/WebSocket API for programmatic interaction with system shells. \n\nScope: these are the paths a device serves — the gateway's own API. The relay and `shell-tunnel connect` are transports that carry this same API rather than surfaces of their own, so their routes (`/d/<device>/...`, `/relay/v1/devices`, and connect's local port) are not listed here; docs/USAGE.md documents those. A status code that only arises when a request crosses a relay is documented on the path it happens to, not separately.",
+    "description": "Ultra-lightweight remote shell gateway. Provides a cross-platform REST/WebSocket API for programmatic interaction with system shells. \n\nScope: these are the paths a device serves — the gateway's own API. The relay and `shell-tunnel connect` are transports that carry this same API rather than surfaces of their own, so their routes (`/d/<device>/...`, `/relay/v1/devices`, and connect's local port) are not listed here; docs/USAGE.md documents those. A status code that only arises when a request crosses a relay is documented on the path it happens to, not separately.\n\nWith authentication off, a request on any path whose `Origin` header is not the server's own (same name and port as `Host`), or whose `Sec-Fetch-Site` header is neither `same-origin` nor `none`, answers `403` with a plain-text reason starting `origin-not-allowed` or `fetch-site-not-allowed`, unless the server was started with --cors-allow-any (since 0.34.0).",
     "version": "0.33.1",
     "license": {
       "name": "MIT",
@@ -2330,7 +2330,7 @@
             "description": "No key in `X-Shell-Tunnel-Key`, or one this server does not know. A key in `Authorization` is not read here."
           },
           "403": {
-            "description": "The key holds neither `expose:{name}` nor `expose:*`."
+            "description": "The key holds neither `expose:{name}` nor `expose:*`. With authentication off, instead: a browser made the request for another origin, a link or redirect from another site included (`origin-not-allowed` / `fetch-site-not-allowed`, plain text, since 0.34.0)."
           },
           "404": {
             "description": "`expose-not-found`: nothing is exposed under that name.",
@@ -2387,7 +2387,7 @@
             "description": "No key in `X-Shell-Tunnel-Key`, or one this server does not know. A key in `Authorization` is not read here."
           },
           "403": {
-            "description": "The key holds neither `expose:{name}` nor `expose:*`."
+            "description": "The key holds neither `expose:{name}` nor `expose:*`. With authentication off, instead: a browser made the request for another origin, a link or redirect from another site included (`origin-not-allowed` / `fetch-site-not-allowed`, plain text, since 0.34.0)."
           },
           "404": {
             "description": "`expose-not-found`: nothing is exposed under that name.",
@@ -2444,7 +2444,7 @@
             "description": "No key in `X-Shell-Tunnel-Key`, or one this server does not know. A key in `Authorization` is not read here."
           },
           "403": {
-            "description": "The key holds neither `expose:{name}` nor `expose:*`."
+            "description": "The key holds neither `expose:{name}` nor `expose:*`. With authentication off, instead: a browser made the request for another origin, a link or redirect from another site included (`origin-not-allowed` / `fetch-site-not-allowed`, plain text, since 0.34.0)."
           },
           "404": {
             "description": "`expose-not-found`: nothing is exposed under that name.",
@@ -2501,7 +2501,7 @@
             "description": "No key in `X-Shell-Tunnel-Key`, or one this server does not know. A key in `Authorization` is not read here."
           },
           "403": {
-            "description": "The key holds neither `expose:{name}` nor `expose:*`."
+            "description": "The key holds neither `expose:{name}` nor `expose:*`. With authentication off, instead: a browser made the request for another origin, a link or redirect from another site included (`origin-not-allowed` / `fetch-site-not-allowed`, plain text, since 0.34.0)."
           },
           "404": {
             "description": "`expose-not-found`: nothing is exposed under that name.",
@@ -2558,7 +2558,7 @@
             "description": "No key in `X-Shell-Tunnel-Key`, or one this server does not know. A key in `Authorization` is not read here."
           },
           "403": {
-            "description": "The key holds neither `expose:{name}` nor `expose:*`."
+            "description": "The key holds neither `expose:{name}` nor `expose:*`. With authentication off, instead: a browser made the request for another origin, a link or redirect from another site included (`origin-not-allowed` / `fetch-site-not-allowed`, plain text, since 0.34.0)."
           },
           "404": {
             "description": "`expose-not-found`: nothing is exposed under that name.",
@@ -2615,7 +2615,7 @@
             "description": "No key in `X-Shell-Tunnel-Key`, or one this server does not know. A key in `Authorization` is not read here."
           },
           "403": {
-            "description": "The key holds neither `expose:{name}` nor `expose:*`."
+            "description": "The key holds neither `expose:{name}` nor `expose:*`. With authentication off, instead: a browser made the request for another origin, a link or redirect from another site included (`origin-not-allowed` / `fetch-site-not-allowed`, plain text, since 0.34.0)."
           },
           "404": {
             "description": "`expose-not-found`: nothing is exposed under that name.",
@@ -2672,7 +2672,7 @@
             "description": "No key in `X-Shell-Tunnel-Key`, or one this server does not know. A key in `Authorization` is not read here."
           },
           "403": {
-            "description": "The key holds neither `expose:{name}` nor `expose:*`."
+            "description": "The key holds neither `expose:{name}` nor `expose:*`. With authentication off, instead: a browser made the request for another origin, a link or redirect from another site included (`origin-not-allowed` / `fetch-site-not-allowed`, plain text, since 0.34.0)."
           },
           "404": {
             "description": "`expose-not-found`: nothing is exposed under that name.",
