@@ -3,7 +3,7 @@
   "info": {
     "title": "Shell-Tunnel API",
     "description": "Ultra-lightweight remote shell gateway. Provides a cross-platform REST/WebSocket API for programmatic interaction with system shells. \n\nScope: these are the paths a device serves — the gateway's own API. The relay and `shell-tunnel connect` are transports that carry this same API rather than surfaces of their own, so their routes (`/d/<device>/...`, `/relay/v1/devices`, and connect's local port) are not listed here; docs/USAGE.md documents those. A status code that only arises when a request crosses a relay is documented on the path it happens to, not separately.\n\nWith authentication off, a request on any path whose `Origin` header is not the server's own (same name and port as `Host`), or whose `Sec-Fetch-Site` header is neither `same-origin` nor `none`, answers `403` with a plain-text reason starting `origin-not-allowed` or `fetch-site-not-allowed`, unless the server was started with --cors-allow-any (since 0.34.0).",
-    "version": "0.33.1",
+    "version": "0.34.0",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
