@@ -31,6 +31,9 @@ use serde::{Deserialize, Serialize};
 
 use store::{Shelf, Store};
 
+/// What a token must hold to take, read and remove checkpoints.
+pub const CAPABILITY: &str = "checkpoint";
+
 /// What the operator chose at startup.
 #[derive(Debug, Clone)]
 pub struct Settings {

@@ -150,6 +150,9 @@ pub struct AuditEvent {
     /// The exposed service an `expose` event is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expose: Option<String>,
+    /// The checkpoint a `checkpoint.*` event is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
 }
 
 impl AuditEvent {
@@ -181,6 +184,7 @@ impl AuditEvent {
             process_id: None,
             target: None,
             expose: None,
+            checkpoint_id: None,
         }
     }
 
@@ -285,6 +289,19 @@ impl AuditEvent {
     /// Attach where a move put its entry.
     pub fn with_target(mut self, path: impl Into<String>) -> Self {
         self.target = Some(path.into());
+        self
+    }
+
+    /// Name the checkpoint this event is about.
+    pub fn with_checkpoint(mut self, id: impl Into<String>) -> Self {
+        self.checkpoint_id = Some(id.into());
+        self
+    }
+
+    /// Record how many files something saved, and their total size.
+    pub fn with_saved(mut self, files: u64, bytes: u64) -> Self {
+        self.entries = Some(files);
+        self.bytes = Some(bytes);
         self
     }
 

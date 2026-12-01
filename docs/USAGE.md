@@ -128,7 +128,7 @@ posture — the bind address and the public path decide it.
 | | Loopback bind, no tunnel or relay | Tunnel, relay, or a non-loopback bind |
 |---|---|---|
 | Authentication | as configured | **required**; a key is generated if none is given |
-| Issued token | full control (wildcard) | **`operator`** — the same reach today, but it does not inherit capabilities added later |
+| Issued token | full control (wildcard) | **`operator`** — a list rather than everything: no `expose:*`, and a later capability is in it only if that version adds it ([§4](#4-authentication-and-capabilities)) |
 | Audit trail | off | **on**, at `shell-tunnel-audit.jsonl` in the working directory unless `--audit-log` says otherwise |
 | `--no-auth` | honoured | **refused** |
 
@@ -299,6 +299,8 @@ as the hazard.
   held a session id gets `404` and opens a new one.
 - Every upload in flight. Its staging file is left behind and swept as an
   orphan; the transfer starts over rather than resuming.
+- A checkpoint being saved (§3.5). It reads `failed`, `interrupted`; the ones
+  already `ready` are on disk and stay.
 
 Neither is recovered on restart, and neither is a failure to report — but a
 caller that assumes a session id outlives the process will see it as one.
@@ -317,7 +319,8 @@ version; nothing asks GitHub for "the latest".
 
 **When.** Once the device has been idle for 60 seconds without a break — no request
 being served, no response still on its way out through the relay, no command running in
-a session, no background process running, no upload open — and then after a
+a session, no background process running, no upload open, no checkpoint being saved
+or removed — and then after a
 random delay of up to five minutes, so a fleet that saw one relay restart does not
 restart all at once. A session that merely exists does not count as busy. The device
 then answers every request except `/health` with `503 this device is restarting to
@@ -758,6 +761,8 @@ notices, which on default settings is hours.
 | `GET`, `DELETE` | `/api/v1/processes/{id}` | `exec` |
 | `GET` | `/api/v1/processes/{id}/output` | `exec` |
 | `POST` | `/api/v1/processes/{id}/stdin`, `/api/v1/processes/{id}/signal` | `exec` |
+| `GET`, `POST` | `/api/v1/checkpoints` ([§3.5](#35-checkpoints)) | `checkpoint` |
+| `GET`, `DELETE` | `/api/v1/checkpoints/{id}` | `checkpoint` |
 | any | `/x/{name}`, `/x/{name}/…` — an exposed service ([§3.4](#34-exposed-services)); key in `X-Shell-Tunnel-Key` | `expose:{name}` or `expose:*` |
 
 `GET /api/v1/fs/uploads/{id}` needs `fs.write`, not `fs.read` — an upload session is a
@@ -1353,6 +1358,107 @@ that checks no credential of its own — many do, on the reasoning that only thi
 can reach them — is guarded by this server's key alone once exposed, and the banner says
 so.
 
+### 3.5 Checkpoints
+
+A checkpoint saves one folder's tree as it is now (since 0.36.0). The server owns the
+folder and the place it is saved to; a caller decides when.
+
+**This release saves, lists and removes checkpoints. It cannot bring a folder back to
+one** — there is no restore request yet, and the store's layout is not a supported
+format to restore from by hand.
+
+```bash
+shell-tunnel -k $KEY --preset operator \
+  --fs-root /srv \
+  --checkpoint-root /srv/work \
+  --checkpoint-store /var/lib/shell-tunnel/checkpoints \
+  --checkpoint-keep 20 --checkpoint-max-bytes 8000000000
+```
+
+The four `--checkpoint-*` flags above go together; there is no default for where the
+checkpoints go or how much they may take, and `0` is refused for any limit. Startup
+also refuses: a store that overlaps the folder or `--fs-root` (a token holding the file
+API could change it), a folder outside `--fs-root`, an `--audit-log` inside the folder,
+a store that is a link or belongs to another account, a directory that holds something
+else, and a store another running server is using.
+
+| Method | Path | Answer |
+|---|---|---|
+| `POST` | `/api/v1/checkpoints` — body `{"label":"…"}`, or none | `202` and the checkpoint, `state: "creating"` |
+| `GET` | `/api/v1/checkpoints` | `{"checkpoints":[…]}`, newest first |
+| `GET` | `/api/v1/checkpoints/{id}` | one checkpoint |
+| `DELETE` | `/api/v1/checkpoints/{id}` | `204`; content other checkpoints use stays |
+
+All four need the `checkpoint` capability. Creating answers at once because a large
+folder takes longer than a relayed request may wait; poll the checkpoint until its
+`state` is `ready` or `failed`. Poll about once a second or slower: a request made
+directly to the server counts against its rate limit, 100 a minute by default (§4).
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"label":"before the upgrade"}' \
+  http://127.0.0.1:3000/api/v1/checkpoints
+# {"id":"cp-6f1c0d9a2b7e4c31","state":"creating","kind":"explicit","label":"before the upgrade",
+#  "created_at":1796083200000,"files":0,"bytes":0,"skipped":[]}
+
+curl -s -H "Authorization: Bearer $KEY" \
+  http://127.0.0.1:3000/api/v1/checkpoints/cp-6f1c0d9a2b7e4c31
+# {"id":"cp-6f1c0d9a2b7e4c31","state":"ready",…,"files":1204,"bytes":52428800,
+#  "skipped":[{"path":"cache/big.iso","reason":"too_large"}]}
+```
+
+`created_at` is Unix milliseconds. `files` and `bytes` count what is saved — while
+`creating`, saved so far.
+
+**What is not saved is listed**, never left out in silence:
+
+| `reason` | The path |
+|---|---|
+| `too_large` | is larger than `--checkpoint-max-file-bytes` (by default, the store's own limit) |
+| `unstable` | kept changing while it was read, or was replaced by a link while the folder was being gone through |
+| `unreadable` | could not be opened or listed. For a directory, nothing under it is saved |
+| `unsupported` | is not a file, directory or link (a pipe, a socket, a device) |
+| `not_utf8` | has a name, or a link target, that is not valid Unicode |
+| `upload_staging` | is the `.shell-tunnel-uploads` folder of uploads in progress |
+| `foreign_hard_link` | Unix: has a second name elsewhere and belongs to someone other than the folder's owner |
+
+Links are recorded as links and not followed. Consistency is per file, not one instant
+of the whole folder: a caller that needs an instant stops its processes first. Owners,
+permissions beyond the Unix execute bit, and extended attributes are not recorded.
+
+**Failure.** A checkpoint that ends `failed` carries `failure: {"reason","message"}`:
+`store_full` (it does not fit), `interrupted` (the server stopped before it finished),
+`io`, or `unreadable_record` (written by a version this one cannot read, or damaged;
+while such a record exists nothing is removed from the store, and deleting it lifts
+that).
+
+**Limits.** Past `--checkpoint-keep` the oldest go, failed ones first. To make room
+within `--checkpoint-max-bytes`, older checkpoints are removed — never the most recent
+one a caller asked for, and none at all when removing every other one would not be
+enough; the new checkpoint then fails with `store_full`. Content is stored once however
+many files or checkpoints hold it. The byte limit counts file content, not the records.
+
+**One job at a time.** While a checkpoint is being saved or removed, another `POST` or
+`DELETE` answers `409 checkpoint-busy`. A device following its relay's version does not
+update while one runs.
+
+**Who can read the store.** It holds copies of the folder's files. The server makes it
+readable by its own account only (Unix), or by its account, the system and
+administrators (Windows), and refuses one owned by someone else. Put it where only the
+server's account can create or rename things: an account that can replace the store
+directory, or a directory above it, is not guarded against. A command run through
+`exec` runs as the server's account and can remove the store — a checkpoint protects
+against accidents, not against a process that sets out to destroy it. Without
+`--fs-root` the file API reaches the store too.
+
+`GET /api/v1` reports `checkpoints`: `{"enabled": false}` when the flags are absent.
+With them, a token holding `checkpoint` is told `enabled`, `root`, `store`, `limits`
+(`keep`, `max_bytes`, `max_file_bytes`) and `usage` (`checkpoints`, `bytes`); any other
+valid token is told `{"enabled": true}` and no more. With authentication off everything
+is told. A server without the flags answers the four
+requests with `501 checkpoints-not-enabled`; a server older than the feature answers
+`404` and has no `checkpoints` section.
+
 ## 4. Authentication and capabilities
 
 Opaque bearer tokens in `Authorization: Bearer <token>`. `/health` never
@@ -1369,6 +1475,7 @@ Each token carries a set of capabilities; each route declares the one it needs:
 | `session.manage` | create and delete sessions |
 | `fs.read` | `list`, `stat`, read/download a file |
 | `fs.write` | delete a file or a directory tree, make a directory, move an entry, write a small file in one request, and the whole upload-session lifecycle (including reading a session's own resume point) |
+| `checkpoint` | save the configured folder, and list, read and remove checkpoints ([§3.5](#35-checkpoints)) |
 | `action:<id>` | run the named action `<id>` ([§3.2](#32-named-actions)), and nothing else |
 | `action:*` | run every named action this server defines |
 | `expose:<name>` | reach the service exposed as `<name>` ([§3.4](#34-exposed-services)), and nothing else |
@@ -1382,7 +1489,7 @@ Presets are a convenience, not a wire contract:
 
 | Preset | Capabilities |
 |---|---|
-| `operator` | `exec`, `session.read`, `session.manage`, `fs.read`, `fs.write`, `action:*` — not `expose:*` |
+| `operator` | `exec`, `session.read`, `session.manage`, `fs.read`, `fs.write`, `checkpoint` (since 0.36.0), `action:*` — not `expose:*` |
 | `file-write` | `fs.read`, `fs.write` — no `exec` |
 | `file-read` | `fs.read` — no `exec` |
 | `full-control` | `*` |
@@ -1693,6 +1800,10 @@ capability token is the access control — withhold `exec` to deny execution.
 | `process.exit` | a background process ended on its own or by a signal (one that `DELETE` or a server stop ends is recorded as `process.delete` instead) | `process_id`, `exit_code` (absent when a signal ended it on Linux or macOS), `duration_ms`, `bytes` (stdout and stderr together) |
 | `process.stdin` | bytes written to a background process's stdin | `process_id`, `bytes` — never what was written |
 | `process.signal` | a signal sent | `process_id`, `reason` (`terminate`, `kill`, `interrupt`) |
+| `checkpoint.create` | a checkpoint finished, saved or failed (§3.5) | `checkpoint_id`, `duration_ms`; `entries` (files saved) and `bytes` when it is ready; `reason` (`io`, `interrupted`) when it failed |
+| `checkpoint.create.refused` | a checkpoint was not taken: another job was running, or it did not fit | `status` and `reason` (`checkpoint-busy`) for the refused request; `checkpoint_id` and `reason` (`store-full`) for one that did not fit |
+| `checkpoint.delete` | a checkpoint was removed on request. Removal to stay within the limits writes nothing, and neither does listing or reading checkpoints | `checkpoint_id` |
+| `checkpoint.delete.refused` | a removal was refused | `status`, `reason` (`checkpoint-busy`, `checkpoint-not-found`, `bad-id`, `checkpoint-failed`), `checkpoint_id` (not for `bad-id`) |
 | `process.delete` | a handle removed | `process_id`, `reason` (`ended` when its process was still running and was ended, `removed` when it had exited, `server-stopping` for each process a server stop ends) |
 | `upload.start` | a session opened | `file` (destination), `bytes` (declared size), `upload_id` |
 | `upload.refused` | a session the server declined to open | `file`, `status`, `reason` (`destination-busy`, `destination-is-directory`, `reserved-path`, `bad-digest`, `too-many-uploads`, `io-error` — the same code the HTTP body carries). No `upload_id`: no session was opened to name |
@@ -2331,6 +2442,11 @@ is involved to spend anything further.
 | `--fs-root <PATH>` | Confine the filesystem API to this directory | the whole machine |
 | `--actions <FILE>` | Serve the named actions defined in this JSON file ([§3.2](#32-named-actions)). Read once at startup; any mistake in it ends startup | none |
 | `--expose <NAME=URL>` | Pass `/x/NAME/…` to a loopback HTTP service ([§3.4](#34-exposed-services)). Repeatable. The URL must be `http://` on `127.0.0.1`, `[::1]` or `localhost`; anything else ends startup | none |
+| `--checkpoint-root <DIR>` | Save this folder on request ([§3.5](#35-checkpoints)). Needs the next three flags; inside `--fs-root` when that is given | off |
+| `--checkpoint-store <DIR>` | Where checkpoints are kept: new or empty, outside the folder and `--fs-root` | - |
+| `--checkpoint-keep <N>` | How many checkpoints are kept | - |
+| `--checkpoint-max-bytes <N>` | How many bytes of file content the store holds | - |
+| `--checkpoint-max-file-bytes <N>` | Leave out files larger than this | whatever fits the store |
 | `--fs-chunk-size <N>` | Upload chunk size, in bytes. Must stay under the relay's 8 MiB body ceiling — refused at startup at or above it. Sets the size for both a direct and a relayed request; without it, a relay-forwarded request is advertised a smaller size than a direct one (§10) | `4194304` (4 MiB) direct; `262144` (256 KiB) for a request that crossed a relay |
 | `--check-update` / `--update` / `--no-update-check` | *(self-update builds)* | - |
 
@@ -2475,6 +2591,10 @@ startup rather than serving local-only.
 | `A publicly reachable server writes an audit trail, and its default location (shell-tunnel-audit.jsonl) resolves inside --fs-root` | the working directory (where the default audit log lands) sits inside `--fs-root`, and no `--audit-log` was given | pass `--audit-log` with a path outside the fs root, or point `--fs-root` elsewhere |
 | `A publicly reachable server writes an audit trail, and its default location (shell-tunnel-audit.jsonl) cannot be created` | the working directory is not writable — a read-only service directory, a share, a protected install location | start the server somewhere writable, or pass `--audit-log` with a path elsewhere |
 | `403 origin-not-allowed: …` or `403 fetch-site-not-allowed: …` | authentication is off and a browser made the request for another origin ([§4](#web-pages-of-other-origins)) | for a browser interface, start with `--require-auth` and send the key, or accept any page with `--cors-allow-any` |
+| `Configuration error: checkpoints need --checkpoint-root, … together; missing: …` (exit 2) | some of the checkpoint flags were given without the others | add the ones it names |
+| `Configuration error: …--checkpoint-…` or `checkpoints cannot be set up: …` (exit 2) | the folder or the store is placed or owned in a way §3.5 refuses, or the store is in use | the line says which |
+| `501 checkpoints-not-enabled` | this server was started without `--checkpoint-root` | start it with the flags, or do without |
+| `409 checkpoint-busy` | a checkpoint is being saved or removed | poll the running one and send again; nothing was started |
 | `relay refused this connection: HTTP 429` | the relay is rate limiting this device's **address**, not rejecting the device | transient — the device keeps retrying and attaches once the address is under the limit. If it persists, something else on this outbound address is spending the relay's per-address budget: raise the relay's limit, or give the device an address of its own |
 | `could not open a data connection to the relay: the relay answered HTTP 429 …` (device log, `WARN`) | same cause, on a replacement data connection: the device stays attached but cannot refill its pool, so callers get `503` | same remedy. Before 0.25.0 a caller sharing the device's address caused this with nothing but its own upload, and the line was `debug` only |
 | `could not open a data connection to the relay: <reason>. Requests to this device answer 503 while none is waiting` (device log, `WARN`) | a replacement data connection failed for the reason named — `could not connect`, `the TLS handshake failed`, `the relay refused the upgrade: HTTP <status>`, `the handshake failed`, `no answer from the relay within <time>`. The device stays attached but cannot refill its pool, so callers get `503 no data connection available`. Said once per distinct reason a minute, with `(N more like it since the last report)` | fix what the reason names. Before this release every reason but `429` was `debug` only, so a device could answer `503` for as long as the cause lasted while its log said it was attached |

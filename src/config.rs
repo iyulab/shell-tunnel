@@ -415,8 +415,9 @@ impl Config {
         //
         // The actual reach is the same as `full-control` — `operator` already
         // has `exec`, and `exec` reaches every file this process can reach.
-        // Only one thing changes: it does not automatically pick up
-        // capabilities added later. That is the wildcard's real danger.
+        // What changes is that it is a list: a capability added later is in it
+        // only if somebody puts it there. Picking everything up unasked is the
+        // wildcard's real danger.
         //
         // An explicit scope is left untouched. If the consumer chose it, that
         // is the answer.
@@ -1351,9 +1352,9 @@ mod tests {
 
     #[test]
     fn the_exposed_token_is_not_a_wildcard() {
-        // The actual reach is unchanged. What changes is one thing: it does not
-        // automatically pick up capabilities added later. That is the wildcard's
-        // real danger.
+        // A list rather than everything: a capability added later is in it only
+        // if somebody puts it there. Picking everything up unasked is the
+        // wildcard's real danger.
         let mut config = Config::default();
         config.harden_for_public_exposure(&tunnel_args()).unwrap();
 

@@ -13,6 +13,15 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   rotates to `<FILE>.1` at 64 MiB (`--log-max-bytes`; `0` never rotates). A file that cannot be
   opened, that sits inside `--fs-root`, or that is the audit trail ends startup.
 
+- **Checkpoints of one folder — saving only; there is no restore yet.** `--checkpoint-root`,
+  `--checkpoint-store`, `--checkpoint-keep` and `--checkpoint-max-bytes` (optionally
+  `--checkpoint-max-file-bytes`) turn on `/api/v1/checkpoints`: save the folder as it is, list,
+  read and delete what was saved. What could not be saved is listed on the checkpoint. A new
+  capability, `checkpoint`, which the `operator` preset holds — so an `operator` key, including
+  the one a reachable server issues, can use it once the flags are given. `GET /api/v1` gains
+  `checkpoints`: whether they are on for any token, and the folder, store and limits for a
+  token holding `checkpoint`. `docs/USAGE.md` §3.5.
+
 ### Changed
 
 - **`execute` returns the control characters a command wrote (breaking).** `output`, `stdout` and
@@ -30,6 +39,9 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   `max_bytes` and `state`, and `audit::FileState` is gone; build one with `AuditSink::file` or
   `file_with_limit`. `cli::Args` has new fields, `log_file` and `log_max_bytes_raw`, and
   `cli::ArgsError` a new variant, `Requires`.
+
+- **Library (breaking).** `AppState` has a new field, `checkpoints`, `AuditEvent` has
+  `checkpoint_id`, and the `api::handlers::api_info` handler takes the caller's capabilities.
 
 ### Fixed
 

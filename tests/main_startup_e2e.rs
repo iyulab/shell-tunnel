@@ -2143,3 +2143,161 @@ fn a_command_inherits_the_callers_rust_log_and_never_the_servers() {
         "the server's own environment passes through untouched, whatever -l says"
     );
 }
+
+/// A folder to checkpoint, a place for the store, and the flags naming them.
+struct CheckpointFlags {
+    dir: tempfile::TempDir,
+}
+
+impl CheckpointFlags {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("jail/work")).expect("mkdir");
+        Self { dir }
+    }
+
+    fn path(&self, below: &str) -> String {
+        self.dir.path().join(below).to_string_lossy().into_owned()
+    }
+
+    fn flags(&self, store: &str) -> Vec<String> {
+        [
+            "--port",
+            "0",
+            "--checkpoint-root",
+            &self.path("jail/work"),
+            "--checkpoint-store",
+            &self.path(store),
+            "--checkpoint-keep",
+            "3",
+            "--checkpoint-max-bytes",
+            "1000000",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    /// Start with `flags`, expecting a refusal; its explanation.
+    fn refusal(&self, flags: &[String]) -> String {
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let (code, _stdout, stderr) = run_with_timeout(&flags, Duration::from_secs(15));
+        assert_eq!(code, Some(2), "expected exit 2; stderr: {stderr}");
+        stderr
+    }
+}
+
+#[test]
+fn checkpoint_flags_that_do_not_come_together_refuse_to_start() {
+    let fx = CheckpointFlags::new();
+    let all = fx.flags("store");
+
+    // Drop one required flag and its value at a time.
+    for (at, missing) in [
+        (2, "--checkpoint-root"),
+        (4, "--checkpoint-store"),
+        (6, "--checkpoint-keep"),
+        (8, "--checkpoint-max-bytes"),
+    ] {
+        let mut flags = all.clone();
+        flags.drain(at..at + 2);
+        let stderr = fx.refusal(&flags);
+        assert!(
+            stderr.contains(&format!("missing: {missing}")),
+            "{missing}: {stderr}"
+        );
+    }
+    let stderr = fx.refusal(&[
+        "--port".into(),
+        "0".into(),
+        "--checkpoint-max-file-bytes".into(),
+        "5".into(),
+    ]);
+    assert!(stderr.contains("--checkpoint-root"), "{stderr}");
+    assert!(!fx.dir.path().join("store").exists());
+}
+
+#[test]
+fn a_checkpoint_limit_of_zero_refuses_to_start() {
+    let fx = CheckpointFlags::new();
+    let mut flags = fx.flags("store");
+    flags[7] = "0".to_string();
+
+    let stderr = fx.refusal(&flags);
+
+    assert!(stderr.contains("at least 1"), "{stderr}");
+}
+
+#[test]
+fn checkpoint_places_that_would_undo_a_protection_refuse_to_start() {
+    let fx = CheckpointFlags::new();
+    let jailed = |store: &str| {
+        let mut flags = fx.flags(store);
+        flags.extend(["--fs-root".to_string(), fx.path("jail")]);
+        flags
+    };
+
+    // A file token could reach the store and change or remove it.
+    let stderr = fx.refusal(&jailed("jail/store"));
+    assert!(stderr.contains("--checkpoint-store"), "{stderr}");
+    assert!(stderr.contains("--fs-root"), "{stderr}");
+    assert!(!fx.dir.path().join("jail/store").exists());
+
+    // The checkpointed folder lies outside what the file API may touch.
+    std::fs::create_dir(fx.dir.path().join("elsewhere")).expect("mkdir");
+    let mut outside = jailed("store");
+    outside[3] = fx.path("elsewhere");
+    let stderr = fx.refusal(&outside);
+    assert!(stderr.contains("--checkpoint-root"), "{stderr}");
+    assert!(stderr.contains("--fs-root"), "{stderr}");
+
+    // Restoring would roll the audit trail back.
+    let mut audited = fx.flags("store");
+    audited.extend(["--audit-log".to_string(), fx.path("jail/work/audit.jsonl")]);
+    let stderr = fx.refusal(&audited);
+    assert!(stderr.contains("--audit-log"), "{stderr}");
+    assert!(stderr.contains("--checkpoint-root"), "{stderr}");
+    assert!(!fx.dir.path().join("jail/work/audit.jsonl").exists());
+    assert!(!fx.dir.path().join("store").exists());
+
+    // The library's own refusal, with the flag named.
+    let stderr = fx.refusal(&fx.flags("jail/work/store"));
+    assert!(stderr.contains("overlap"), "{stderr}");
+}
+
+#[test]
+fn the_banner_says_what_is_checkpointed_and_the_server_serves_it() {
+    let fx = CheckpointFlags::new();
+    let port = reserved_port();
+    let mut flags = fx.flags("store");
+    flags[1] = port.to_string();
+    flags.extend(["--fs-root".to_string(), fx.path("jail")]);
+    let child = Command::new(BIN)
+        .current_dir(fx.dir.path())
+        .args(&flags)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("binary should start");
+    let mut server = Killed(child);
+
+    let line = wait_for_line(&mut server, Duration::from_secs(30), |l| {
+        l.starts_with("Checkpoints:")
+    });
+
+    assert!(line.contains("work"), "{line}");
+    assert!(line.contains("store"), "{line}");
+    assert!(line.contains("at most 3, 1000000 bytes"), "{line}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server never started listening on {port}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        get_status_with_headers_post(port, "/api/v1/checkpoints", "unused", ""),
+        202
+    );
+}

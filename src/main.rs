@@ -644,7 +644,18 @@ async fn async_main(args: Args) -> shell_tunnel::Result<()> {
         }
     }
 
-    // Opened only now, after the check above has had its chance to refuse —
+    // Checked and opened before the audit sink is created, for the reason the
+    // containment check above runs first: a start that is about to be refused
+    // creates nothing.
+    let checkpoints = match open_checkpoints(&args, fs_root.jail_path(), audit_log.as_deref()) {
+        Ok(checkpoints) => checkpoints,
+        Err(message) => {
+            eprintln!("Configuration error: {message}");
+            std::process::exit(2);
+        }
+    };
+
+    // Opened only now, after the checks above have had their chance to refuse —
     // so a path that cannot be written still stops startup here rather than
     // leaving an operator believing there is a trail, and a path inside the
     // fs jail never gets this far at all.
@@ -767,6 +778,11 @@ async fn async_main(args: Args) -> shell_tunnel::Result<()> {
     for line in expose_banner(&exposes, config.security.auth.enabled, resolved.as_ref()) {
         outln!("{line}");
     }
+    if let Some(checkpoints) = &checkpoints {
+        for line in checkpoint_banner(&checkpoints.report(), fs_root.jail_path().is_none()) {
+            outln!("{line}");
+        }
+    }
     // Only when there is something to explain. A relay-forwarded request is
     // now held to a different chunk size than a direct one (Phase 3: a direct
     // caller reaches this device without the relay's fixed request deadline
@@ -837,6 +853,10 @@ async fn async_main(args: Args) -> shell_tunnel::Result<()> {
         .with_exposes(exposes);
 
     let state = state.with_chunk_size(chunk_size, relayed_chunk_size);
+    let state = match checkpoints {
+        Some(checkpoints) => state.with_checkpoints(checkpoints),
+        None => state,
+    };
 
     // A background process does not outlive the server that started it. Held
     // to the end of this function, so returning, failing, or being dropped by
@@ -2213,6 +2233,70 @@ fn location(path: &Path) -> std::io::Result<PathBuf> {
         _ => Path::new("."),
     };
     Ok(parent.canonicalize()?.join(name))
+}
+
+/// The checkpoints the flags ask for, refusing a placement that would undo a
+/// protection the other flags give.
+fn open_checkpoints(
+    args: &Args,
+    jail: Option<&Path>,
+    audit_log: Option<&Path>,
+) -> Result<Option<shell_tunnel::checkpoint::Checkpoints>, String> {
+    use shell_tunnel::checkpoint::{is_within, Checkpoints};
+
+    let Some(settings) = args.checkpoint_settings()? else {
+        return Ok(None);
+    };
+    let within = |flag: &str, inner: &Path, outer: &Path| {
+        is_within(inner, outer)
+            .map_err(|e| format!("{flag} {} cannot be checked: {e}", inner.display()))
+    };
+    if let Some(jail) = jail {
+        if !within("--checkpoint-root", &settings.root, jail)? {
+            return Err(format!(
+                "--checkpoint-root {} is outside --fs-root {}",
+                settings.root.display(),
+                jail.display()
+            ));
+        }
+        if within("--checkpoint-store", &settings.store, jail)?
+            || within("--fs-root", jail, &settings.store)?
+        {
+            return Err(format!(
+                "--checkpoint-store {} overlaps --fs-root {}: a token holding the file API could change or remove the checkpoints",
+                settings.store.display(),
+                jail.display()
+            ));
+        }
+    }
+    if let Some(log) = audit_log {
+        if within("--audit-log", log, &settings.root)? {
+            return Err(format!(
+                "--audit-log {} is inside --checkpoint-root {}: restoring a checkpoint would change the trail. Pass --audit-log with a path outside it",
+                log.display(),
+                settings.root.display()
+            ));
+        }
+    }
+    Checkpoints::open(settings)
+        .map(Some)
+        .map_err(|e| format!("checkpoints cannot be set up: {e}"))
+}
+
+/// What is checkpointed, where, and within which limits.
+fn checkpoint_banner(report: &shell_tunnel::checkpoint::Report, machine_wide: bool) -> Vec<String> {
+    let limits = &report.limits;
+    let mut lines = vec![format!(
+        "Checkpoints: {}, kept in {} (at most {}, {} bytes)",
+        report.root, report.store, limits.keep, limits.max_bytes
+    )];
+    if machine_wide {
+        lines.push(
+            "             the checkpoint store is within the file API's reach — nothing is outside a machine-wide file API"
+                .to_string(),
+        );
+    }
+    lines
 }
 
 /// Whether `audit_log`'s canonical location sits under `fs_root`.

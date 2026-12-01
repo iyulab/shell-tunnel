@@ -221,6 +221,7 @@ fn routes() -> Router<AppState> {
         .route("/actions", get(super::actions::list_actions))
         .route("/actions/{id}", post(super::actions::run_action))
         .nest("/processes", process_routes())
+        .nest("/checkpoints", checkpoint_routes())
         .nest("/fs", fs_routes())
         .nest("/sessions", session_routes);
 
@@ -376,6 +377,9 @@ pub fn required_capability(method: &Method, matched_path: &str) -> RequiredCapab
             Capability("exec")
         }
         (_, "/api/v1/sessions/{id}/ws") => Capability("exec"),
+        (_, "/api/v1/checkpoints" | "/api/v1/checkpoints/{id}") => {
+            Capability(crate::checkpoint::CAPABILITY)
+        }
         ("GET", "/api/v1/fs/list") => Capability("fs.read"),
         ("GET", "/api/v1/fs/stat") => Capability("fs.read"),
         ("GET", "/api/v1/fs/file") => Capability("fs.read"),
@@ -1342,6 +1346,13 @@ fn process_routes() -> Router<AppState> {
         .route("/{id}/output", get(p::output))
         .route("/{id}/stdin", post(p::stdin))
         .route("/{id}/signal", post(p::signal))
+}
+
+fn checkpoint_routes() -> Router<AppState> {
+    use super::checkpoints as c;
+    Router::new()
+        .route("/", get(c::list).post(c::create))
+        .route("/{id}", get(c::get).delete(c::delete))
 }
 
 /// Filesystem routes, shared by the plain and the secured router.

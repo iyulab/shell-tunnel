@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    Json,
+    Extension, Json,
 };
 
 use super::types::{
@@ -14,6 +14,7 @@ use super::types::{
 };
 use crate::error::ShellTunnelError;
 use crate::execution::CommandExecutor;
+use crate::security::CapabilitySet;
 use crate::session::{SessionId, SessionState, SessionStore};
 
 /// Shared application state.
@@ -44,6 +45,9 @@ pub struct AppState {
     pub activity: Arc<super::activity::Activity>,
     /// Background processes (`/api/v1/processes`).
     pub processes: crate::execution::processes::ProcessTable,
+    /// The folder this server saves checkpoints of (`/api/v1/checkpoints`).
+    /// `None` unless `--checkpoint-root` named one.
+    pub checkpoints: Option<crate::checkpoint::Checkpoints>,
     /// The relay this server last enrolled with, when it runs as a relay
     /// device. Written by the relay client's attach events, read by
     /// `GET /api/v1`.
@@ -93,6 +97,7 @@ impl AppState {
             exposes: Arc::new(crate::expose::ExposeSet::default()),
             activity: Arc::new(super::activity::Activity::new()),
             processes: crate::execution::processes::ProcessTable::new(),
+            checkpoints: None,
             relay: Arc::new(std::sync::RwLock::new(None)),
         }
     }
@@ -106,6 +111,12 @@ impl AppState {
     /// Expose these services at `/x/<name>/…`.
     pub fn with_exposes(mut self, exposes: crate::expose::ExposeSet) -> Self {
         self.exposes = Arc::new(exposes);
+        self
+    }
+
+    /// Serve checkpoints of the folder `checkpoints` was opened on.
+    pub fn with_checkpoints(mut self, checkpoints: crate::checkpoint::Checkpoints) -> Self {
+        self.checkpoints = Some(checkpoints);
         self
     }
 
@@ -194,7 +205,15 @@ pub async fn health() -> &'static str {
 /// version is otherwise unobservable to a caller, since the relay publishes it
 /// to nobody but the devices it enrols — and a fix split between a relay and a
 /// device works only when both halves are at its version.
-pub async fn api_info(State(state): State<AppState>) -> Json<serde_json::Value> {
+///
+/// `checkpoints.enabled` is told to any caller. The folder, the store and the
+/// limits are told to one that may use them: any valid token reaches this
+/// route, including one that may run a single named action and nothing else.
+/// With authentication off there is no token, and everything is told.
+pub async fn api_info(
+    State(state): State<AppState>,
+    capabilities: Option<Extension<CapabilitySet>>,
+) -> Json<serde_json::Value> {
     let mut info = serde_json::json!({
         "name": "shell-tunnel",
         "version": env!("CARGO_PKG_VERSION"),
@@ -203,6 +222,19 @@ pub async fn api_info(State(state): State<AppState>) -> Json<serde_json::Value> 
     if let Some(relay) = state.relay.read().ok().and_then(|r| r.clone()) {
         info["relay"] = serde_json::json!(relay);
     }
+    // Always present, so that a caller can tell «not turned on» from a server
+    // that predates checkpoints.
+    let may_use = capabilities.map_or(true, |Extension(held)| {
+        held.satisfies(crate::checkpoint::CAPABILITY)
+    });
+    info["checkpoints"] = match &state.checkpoints {
+        Some(checkpoints) if may_use => {
+            let mut report = serde_json::json!(checkpoints.report());
+            report["enabled"] = serde_json::Value::Bool(true);
+            report
+        }
+        configured => serde_json::json!({ "enabled": configured.is_some() }),
+    };
     Json(info)
 }
 
@@ -450,7 +482,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_info_endpoint() {
-        let response = api_info(State(AppState::new())).await;
+        let response = api_info(State(AppState::new()), None).await;
         let json = response.0;
         assert_eq!(json["name"], "shell-tunnel");
         assert_eq!(json["status"], "running");
@@ -461,13 +493,13 @@ mod tests {
     async fn api_info_names_the_relay_a_device_enrolled_with() {
         let state = AppState::new();
         state.record_relay_enrolment(Some("0.30.0".into()));
-        let json = api_info(State(state.clone())).await.0;
+        let json = api_info(State(state.clone()), None).await.0;
         assert_eq!(json["relay"]["version"], "0.30.0", "{json}");
         assert!(json["relay"]["enrolled_at_ms"].as_u64().unwrap() > 0);
 
         // A relay too old to report its version is still reported as one.
         state.record_relay_enrolment(None);
-        let json = api_info(State(state)).await.0;
+        let json = api_info(State(state), None).await.0;
         assert!(json["relay"]["version"].is_null(), "{json}");
     }
 }

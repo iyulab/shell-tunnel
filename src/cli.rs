@@ -100,6 +100,17 @@ pub struct Args {
     pub expose: Vec<String>,
     /// Chunk size advertised to upload clients, in bytes.
     pub fs_chunk_size: Option<usize>,
+    /// The folder `/api/v1/checkpoints` saves. Needs the three flags after it;
+    /// see [`Args::checkpoint_settings`].
+    pub checkpoint_root: Option<PathBuf>,
+    /// Where checkpoints are kept.
+    pub checkpoint_store: Option<PathBuf>,
+    /// How many checkpoints are kept.
+    pub checkpoint_keep: Option<usize>,
+    /// How many bytes of file content the store holds.
+    pub checkpoint_max_bytes: Option<u64>,
+    /// The largest file a checkpoint includes.
+    pub checkpoint_max_file_bytes: Option<u64>,
     /// Rotation limit for the audit trail exactly as the operator wrote it.
     ///
     /// `None` means the flag was absent, which is *not* the same as unbounded —
@@ -172,6 +183,11 @@ impl Default for Args {
             audit_max_bytes_raw: None,
             fs_root: None,
             fs_chunk_size: None,
+            checkpoint_root: None,
+            checkpoint_store: None,
+            checkpoint_keep: None,
+            checkpoint_max_bytes: None,
+            checkpoint_max_file_bytes: None,
             kill_orphans: false,
             cors_allow_any: false,
             log_level: None,
@@ -187,6 +203,53 @@ impl Default for Args {
 }
 
 impl Args {
+    /// The checkpoint settings the flags describe, or `None` when no
+    /// checkpoint flag was given.
+    ///
+    /// Four flags go together: there is no default for where the checkpoints go
+    /// or how much they may take.
+    pub fn checkpoint_settings(&self) -> Result<Option<crate::checkpoint::Settings>, String> {
+        let required = [
+            ("--checkpoint-root", self.checkpoint_root.is_some()),
+            ("--checkpoint-store", self.checkpoint_store.is_some()),
+            ("--checkpoint-keep", self.checkpoint_keep.is_some()),
+            (
+                "--checkpoint-max-bytes",
+                self.checkpoint_max_bytes.is_some(),
+            ),
+        ];
+        if required.iter().all(|(_, given)| !given) && self.checkpoint_max_file_bytes.is_none() {
+            return Ok(None);
+        }
+        match (
+            &self.checkpoint_root,
+            &self.checkpoint_store,
+            self.checkpoint_keep,
+            self.checkpoint_max_bytes,
+        ) {
+            (Some(root), Some(store), Some(keep), Some(max_bytes)) => {
+                Ok(Some(crate::checkpoint::Settings {
+                    root: root.clone(),
+                    store: store.clone(),
+                    keep,
+                    max_bytes,
+                    max_file_bytes: self.checkpoint_max_file_bytes,
+                }))
+            }
+            _ => {
+                let missing: Vec<&str> = required
+                    .iter()
+                    .filter(|(_, given)| !given)
+                    .map(|(flag, _)| *flag)
+                    .collect();
+                Err(format!(
+                    "checkpoints need --checkpoint-root, --checkpoint-store, --checkpoint-keep and --checkpoint-max-bytes together; missing: {}",
+                    missing.join(", ")
+                ))
+            }
+        }
+    }
+
     /// The audit rotation limit to apply, or `None` to never rotate.
     ///
     /// Three inputs, three answers, and the middle one is the reason this is a
@@ -419,6 +482,22 @@ where
                         .parse()
                         .map_err(|_| ArgsError::InvalidValue("fs-chunk-size", value))?,
                 );
+            }
+            Long("checkpoint-root") => {
+                result.checkpoint_root = Some(parser.value()?.parse()?);
+            }
+            Long("checkpoint-store") => {
+                result.checkpoint_store = Some(parser.value()?.parse()?);
+            }
+            Long("checkpoint-keep") => {
+                result.checkpoint_keep = Some(number(&mut parser, "checkpoint-keep")?);
+            }
+            Long("checkpoint-max-bytes") => {
+                result.checkpoint_max_bytes = Some(number(&mut parser, "checkpoint-max-bytes")?);
+            }
+            Long("checkpoint-max-file-bytes") => {
+                result.checkpoint_max_file_bytes =
+                    Some(number(&mut parser, "checkpoint-max-file-bytes")?);
             }
             Short('l') | Long("log-level") => {
                 result.log_level = Some(parser.value()?.parse()?);
@@ -655,6 +734,22 @@ OPTIONS:
                             Default 4194304; 262144 when --relay is given,
                             because a relayed chunk must also finish inside the
                             relay's 120s request deadline
+        --checkpoint-root <DIR>
+                            Save this folder on request, under
+                            /api/v1/checkpoints. Needs the next three flags,
+                            and a token granted `checkpoint`. With --fs-root
+                            the folder must lie inside it
+        --checkpoint-store <DIR>
+                            Where checkpoints are kept: an empty or new
+                            directory outside the folder (and outside
+                            --fs-root), used by one server at a time
+        --checkpoint-keep <N>
+                            How many checkpoints are kept; the oldest make way
+        --checkpoint-max-bytes <N>
+                            How many bytes of file content the store holds
+        --checkpoint-max-file-bytes <N>
+                            Leave out files larger than this, listing them
+                            [default: whatever fits the store]
 
 TLS OPTIONS (with `relay`):
         --tls-self-signed   Serve HTTPS with a self-signed certificate,
@@ -806,6 +901,18 @@ impl From<lexopt::Error> for ArgsError {
     fn from(e: lexopt::Error) -> Self {
         Self::Lexopt(e)
     }
+}
+
+/// The value of a flag that takes a number.
+fn number<T: std::str::FromStr>(
+    parser: &mut lexopt::Parser,
+    flag: &'static str,
+) -> Result<T, ArgsError> {
+    use lexopt::ValueExt;
+    let value: String = parser.value()?.string()?;
+    value
+        .parse()
+        .map_err(|_| ArgsError::InvalidValue(flag, value))
 }
 
 #[cfg(test)]

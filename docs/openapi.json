@@ -47,6 +47,10 @@
     {
       "name": "Exposed services",
       "description": "HTTP services on this machine's loopback, passed through at /x/{name}/... (since 0.32.0)."
+    },
+    {
+      "name": "Checkpoints",
+      "description": "Saving one folder's tree on request (since 0.36.0). No restore yet."
     }
   ],
   "paths": {
@@ -2709,6 +2713,296 @@
           }
         }
       }
+    },
+    "/api/v1/checkpoints": {
+      "get": {
+        "tags": [
+          "Checkpoints"
+        ],
+        "summary": "Every checkpoint, newest first",
+        "operationId": "checkpointList",
+        "description": "Required capability: `checkpoint`. Since 0.36.0.",
+        "responses": {
+          "200": {
+            "description": "The checkpoints.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "checkpoints"
+                  ],
+                  "properties": {
+                    "checkpoints": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Checkpoint"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "501": {
+            "description": "`checkpoints-not-enabled`: the server was started without --checkpoint-root.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UpdatingError"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Checkpoints"
+        ],
+        "summary": "Save the configured folder",
+        "operationId": "checkpointCreate",
+        "description": "Starts saving the folder given with --checkpoint-root and answers at once; poll the checkpoint until its state leaves `creating`. There is no restore request yet.\n\nRequired capability: `checkpoint`. Since 0.36.0.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted; the checkpoint is `creating`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkpoint"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-body`: the body is not JSON.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "409": {
+            "description": "`checkpoint-busy`: another checkpoint is being saved or removed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`invalid-body`: a field this server does not take, or of the wrong type.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`checkpoint-failed`: the store could not be written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "`checkpoints-not-enabled`: the server was started without --checkpoint-root.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UpdatingError"
+          }
+        }
+      }
+    },
+    "/api/v1/checkpoints/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "Checkpoints"
+        ],
+        "summary": "One checkpoint",
+        "operationId": "checkpointGet",
+        "description": "Required capability: `checkpoint`. Since 0.36.0.",
+        "responses": {
+          "200": {
+            "description": "The checkpoint.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkpoint"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`bad-id`: not a checkpoint id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "404": {
+            "description": "`checkpoint-not-found`: deleted, removed to stay within the limits, or never existed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "`checkpoints-not-enabled`: the server was started without --checkpoint-root.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UpdatingError"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Checkpoints"
+        ],
+        "summary": "Remove a checkpoint",
+        "operationId": "checkpointDelete",
+        "description": "Removes the checkpoint and the content only it used.\n\nRequired capability: `checkpoint`. Since 0.36.0.",
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "400": {
+            "description": "`bad-id`: not a checkpoint id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "404": {
+            "description": "`checkpoint-not-found`: deleted, removed to stay within the limits, or never existed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`checkpoint-busy`: another checkpoint is being saved or removed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`checkpoint-failed`: the store could not be changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "`checkpoints-not-enabled`: the server was started without --checkpoint-root.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UpdatingError"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2780,6 +3074,52 @@
                 "type": "integer",
                 "format": "int64",
                 "description": "When this device last enrolled, in Unix milliseconds."
+              }
+            }
+          },
+          "checkpoints": {
+            "type": "object",
+            "description": "Since 0.36.0, always present. `{\"enabled\": false}` without --checkpoint-root. With it, `root`, `store`, `limits` and `usage` are present only for a token holding `checkpoint` (or with authentication off); any other token is told `{\"enabled\": true}`.",
+            "required": [
+              "enabled"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "root": {
+                "type": "string"
+              },
+              "store": {
+                "type": "string"
+              },
+              "limits": {
+                "type": "object",
+                "properties": {
+                  "keep": {
+                    "type": "integer"
+                  },
+                  "max_bytes": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "max_file_bytes": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                }
+              },
+              "usage": {
+                "type": "object",
+                "properties": {
+                  "checkpoints": {
+                    "type": "integer"
+                  },
+                  "bytes": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                }
               }
             }
           }
@@ -3914,6 +4254,107 @@
           "details": {
             "type": "string",
             "description": "Additional detail, when there is any"
+          }
+        }
+      },
+      "Checkpoint": {
+        "type": "object",
+        "required": [
+          "id",
+          "state",
+          "kind",
+          "created_at",
+          "files",
+          "bytes",
+          "skipped"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "cp-6f1c0d9a2b7e4c31"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "creating",
+              "ready",
+              "failed"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "explicit",
+              "auto"
+            ],
+            "description": "`explicit`: a caller asked for it. This release takes no other kind."
+          },
+          "label": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was started, Unix milliseconds."
+          },
+          "files": {
+            "type": "integer",
+            "description": "Files saved; while `creating`, saved so far."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "skipped": {
+            "type": "array",
+            "description": "What is not in it, sorted by path.",
+            "items": {
+              "type": "object",
+              "required": [
+                "path",
+                "reason"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Relative to the folder, with `/` separators."
+                },
+                "reason": {
+                  "type": "string",
+                  "enum": [
+                    "too_large",
+                    "unstable",
+                    "unreadable",
+                    "unsupported",
+                    "not_utf8",
+                    "upload_staging",
+                    "foreign_hard_link"
+                  ]
+                }
+              }
+            }
+          },
+          "failure": {
+            "type": "object",
+            "description": "Present when `state` is `failed`.",
+            "required": [
+              "reason",
+              "message"
+            ],
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "store_full",
+                  "interrupted",
+                  "io",
+                  "unreadable_record"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
           }
         }
       }

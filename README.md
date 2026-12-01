@@ -216,8 +216,9 @@ wildcard, and appends an audit trail to `shell-tunnel-audit.jsonl` in the workin
 directory (`--audit-log` puts it elsewhere). Naming a scope yourself still wins —
 `--preset full-control` keeps the wildcard. Note what `operator` is and is not:
 it holds every capability this version defines except `expose:*` — reaching a service
-exposed with `--expose` is granted by name — and it will not automatically carry
-capabilities added later. The narrowing presets are `file-read` and
+exposed with `--expose` is granted by name. A capability a later version adds is in
+`operator` only if that version puts it there: 0.36.0 did with `checkpoint`, whose
+files `exec` already reaches. The narrowing presets are `file-read` and
 `file-write`, and `action:<id>` grants are narrower still. Keep rate limiting on, and treat the URL and token as credentials. TLS is not optional over the internet — `--tls-self-signed`
 on the relay is one flag, and the fingerprint it prints keeps the connection
 authenticated, not just encrypted. The startup banner states what is actually in force.
@@ -238,7 +239,8 @@ trail, filesystem operations (list, read, write, make directories, move, delete,
 confined by `--fs-root`), background processes read by offset after they start, named actions
 that a token can be granted instead of a shell, responses streamed through the relay, a device
 following its relay's version, running as a Windows service, and HTTP services on the device's
-loopback exposed behind the same keys and audit trail (`--expose`). On the roadmap: native MCP tools.
+loopback exposed behind the same keys and audit trail (`--expose`), and checkpoints of one folder
+(saving only — restoring is not there yet). On the roadmap: native MCP tools.
 
 ## License
 

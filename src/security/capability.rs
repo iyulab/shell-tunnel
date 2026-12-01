@@ -105,6 +105,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "session.manage",
     "fs.read",
     "fs.write",
+    crate::checkpoint::CAPABILITY,
     crate::actions::ANY_ACTION,
     crate::expose::ANY_EXPOSE,
 ];
@@ -134,6 +135,8 @@ pub fn preset(name: &str) -> Option<CapabilitySet> {
                 "session.manage",
                 "fs.read",
                 "fs.write",
+                // Likewise: `exec` can already read and copy every file.
+                crate::checkpoint::CAPABILITY,
                 crate::actions::ANY_ACTION,
                 // Not `expose:*`. A key scoped to `operator` before a service
                 // was exposed must not reach it because the service now is —

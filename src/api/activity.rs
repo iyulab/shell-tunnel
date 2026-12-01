@@ -12,7 +12,8 @@
 //! each command already gets a fresh shell. What is counted is work that a
 //! restart would destroy: a request being served, a response the relay client
 //! is still delivering, a command running in a session, a background process,
-//! an upload being assembled, and an open WebSocket.
+//! an upload being assembled, a checkpoint being saved or removed, and an open
+//! WebSocket.
 //!
 //! The relay leg is counted by the relay client itself
 //! (`RelayClientConfig::activity`), because it outlives the request: the
@@ -20,11 +21,12 @@
 //! client is still handing frames to the relay for as long as the relay takes
 //! them.
 //!
-//! Only the request count lives in the latch word. A session command and an
-//! upload are live *between* requests, holding no guard, so [`Activity::latch`]
-//! alone cannot see them: an upload created and acknowledged just before the
-//! latch leaves the count at zero. The primitive to latch with is
-//! [`latch_if_idle`], which closes the door and then checks those two.
+//! Only the request count lives in the latch word. A session command, an
+//! upload, a background process and a checkpoint job are live *between*
+//! requests, holding no guard, so [`Activity::latch`] alone cannot see them: an
+//! upload created and acknowledged just before the latch leaves the count at
+//! zero. The primitive to latch with is [`latch_if_idle`], which closes the door
+//! and then checks each of them.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -147,10 +149,15 @@ impl Drop for ActivityGuard {
 /// Sessions count only while a command runs in them, not while they merely
 /// exist; see the module comment for why.
 pub fn is_idle(state: &AppState) -> bool {
-    state.activity.in_flight() == 0
-        && state.store.count_active() == 0
+    state.activity.in_flight() == 0 && nothing_between_requests(state)
+}
+
+/// Whether no work is under way that holds no guard.
+fn nothing_between_requests(state: &AppState) -> bool {
+    state.store.count_active() == 0
         && state.uploads.live_count() == 0
         && state.processes.running_count() == 0
+        && !state.checkpoints.as_ref().is_some_and(|c| c.is_busy())
 }
 
 /// Close the latch only if the whole server is idle, and leave it open if not.
@@ -158,21 +165,18 @@ pub fn is_idle(state: &AppState) -> bool {
 /// The one function an updater should latch with. [`Activity::latch`] proves
 /// only that no request is in flight; a live upload or a running session
 /// command holds no guard between requests. So this latches first and
-/// re-checks afterwards, undoing the latch if either is non-zero.
+/// re-checks afterwards, undoing the latch if any such work is under way.
 ///
 /// Re-checking *after* latching is what makes it sound. Once the latch is
 /// closed and the request count was zero, no request is being served and none
-/// can be admitted, and a session command or an upload can only begin through
-/// a request. So the two counts read next cannot rise, and a zero is final.
+/// can be admitted, and such work can only begin through a request. So what is
+/// read next cannot start up again, and finding none is final.
 /// Checking before latching would leave a window for one to begin in between.
 pub fn latch_if_idle(state: &AppState) -> bool {
     if !state.activity.latch() {
         return false;
     }
-    if state.store.count_active() == 0
-        && state.uploads.live_count() == 0
-        && state.processes.running_count() == 0
-    {
+    if nothing_between_requests(state) {
         return true;
     }
     state.activity.unlatch();
