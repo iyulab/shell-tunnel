@@ -3,6 +3,36 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## 0.35.0 — unreleased
+
+### Added
+
+- **The enrolment token can stay off the command line.** `--enroll-token-file <FILE>` reads it from
+  a file (surrounding whitespace removed; an empty file is refused), and `SHELL_TUNNEL_ENROLL_TOKEN`
+  gives it in the environment. Both work for a relay, a device and `connect`. A flag or the file
+  wins over the variable; the flag and the file together are refused. A token given with
+  `--enroll-token` is readable by every account that can list processes, which is what a service
+  definition used to require. The service examples in `docs/USAGE.md` §2 now use the file and the
+  environment.
+
+### Changed
+
+- **A command no longer inherits the server's API key or enrolment token.** A server given its key
+  in `SHELL_TUNNEL_API_KEY` passed it on to every command it ran, so a named action or a program
+  that prints its environment showed it in its output. `SHELL_TUNNEL_API_KEY` and the new
+  `SHELL_TUNNEL_ENROLL_TOKEN` are now removed from the environment of every command, named action
+  and background process; a request that sets one of them in its own `env` still gets the value
+  it set. This is not a boundary against a caller who can read the server's files: a command
+  runs as the server's account, and a token holding `exec` — or `fs.read`, where the file API
+  reaches them, which without `--fs-root` is the whole machine — can still read the server's
+  environment and the token file. A command that read the server's key from its environment has
+  to be given it explicitly.
+
+- **Library (breaking).** `cli::ArgsError` has a new variant, `Unreadable`, and `cli::Args` a new
+  field, `enroll_token_file` — an exhaustive `match` or a struct literal stops compiling.
+  `cli::parse_args` reads only the command line; `Args::resolve_enroll_token` reads the file and
+  the environment, and the binary calls it when it starts serving.
+
 ## 0.34.0 — 2026-12-01
 
 ### Security

@@ -51,7 +51,19 @@ pub struct Args {
     /// Attach to this relay instead of publishing through a tunnel.
     pub relay_url: Option<String>,
     /// Shared secret devices present to attach to this relay.
+    ///
+    /// Parsing fills it from `--enroll-token` only.
+    /// [`Args::resolve_enroll_token`] reads `--enroll-token-file` and
+    /// [`ENROLL_TOKEN_ENV`]; the binary calls it when it starts serving, not
+    /// while parsing, because a Windows service moves to its executable's
+    /// folder in between and a relative file path is meant from there.
     pub enroll_token: Option<String>,
+    /// File holding the enrol token, read by [`Args::resolve_enroll_token`].
+    ///
+    /// The point of it is that a process's arguments are readable by every
+    /// account on the machine and its files need not be: a service started
+    /// with `--enroll-token` shows the secret to anyone who lists processes.
+    pub enroll_token_file: Option<PathBuf>,
     /// Public base URL this relay is reachable at.
     pub public_base: Option<String>,
     /// Stable name to claim on the relay (keeps one URL across reconnects).
@@ -137,6 +149,7 @@ impl Default for Args {
             relay: false,
             relay_url: None,
             enroll_token: None,
+            enroll_token_file: None,
             public_base: None,
             device_name: None,
             follow_relay_updates: false,
@@ -194,6 +207,60 @@ impl Args {
 /// Parse command-line arguments.
 pub fn parse_args() -> Result<Args, ArgsError> {
     parse_args_from(std::env::args_os())
+}
+
+/// Environment variable an enrol token can be given in.
+///
+/// It is one of [`SERVER_SECRET_ENV`], so a command this server runs does not
+/// inherit it.
+pub const ENROLL_TOKEN_ENV: &str = "SHELL_TUNNEL_ENROLL_TOKEN";
+
+/// Environment variables that carry this server's own secrets.
+///
+/// The server reads them; nothing it runs is given them. Every command,
+/// action and background process starts with these removed from the
+/// environment it inherits. A request that names one in its own `env` sets
+/// that value on purpose, and the command gets it.
+pub const SERVER_SECRET_ENV: &[&str] = &["SHELL_TUNNEL_API_KEY", ENROLL_TOKEN_ENV];
+
+impl Args {
+    /// Settle the enrol token from the flag, the file, or the environment.
+    ///
+    /// `--enroll-token` and `--enroll-token-file` are refused together while
+    /// parsing. Either of them wins over `env` — the value of
+    /// [`ENROLL_TOKEN_ENV`] — as `-H` and `-p` win over theirs; an empty
+    /// `env` counts as unset. The file's content is the token with
+    /// surrounding whitespace removed, so the newline an editor or `echo`
+    /// leaves is not part of it, and a file that leaves nothing is refused
+    /// rather than read as an empty token.
+    pub fn resolve_enroll_token(&mut self, env: Option<OsString>) -> Result<(), ArgsError> {
+        if let Some(path) = &self.enroll_token_file {
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                ArgsError::Unreadable("--enroll-token-file", format!("{}: {e}", path.display()))
+            })?;
+            let token = content.trim();
+            if token.is_empty() {
+                return Err(ArgsError::Unreadable(
+                    "--enroll-token-file",
+                    format!("{}: the file is empty", path.display()),
+                ));
+            }
+            self.enroll_token = Some(token.to_string());
+            return Ok(());
+        }
+        if self.enroll_token.is_some() {
+            return Ok(());
+        }
+        if let Some(value) = env {
+            let value = value.into_string().map_err(|_| {
+                ArgsError::Unreadable(ENROLL_TOKEN_ENV, "the value is not valid UTF-8".into())
+            })?;
+            if !value.is_empty() {
+                self.enroll_token = Some(value);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parse arguments from an iterator (for testing).
@@ -268,6 +335,9 @@ where
             }
             Long("enroll-token") => {
                 result.enroll_token = Some(parser.value()?.parse()?);
+            }
+            Long("enroll-token-file") => {
+                result.enroll_token_file = Some(parser.value()?.into());
             }
             Long("public-base") => {
                 result.public_base = Some(parser.value()?.parse()?);
@@ -372,6 +442,14 @@ where
             }
             _ => return Err(arg.unexpected().into()),
         }
+    }
+
+    // Two sources for one secret: there is no right answer to which was meant.
+    if result.enroll_token.is_some() && result.enroll_token_file.is_some() {
+        return Err(ArgsError::Conflicting(
+            "--enroll-token",
+            "--enroll-token-file",
+        ));
     }
 
     // A certificate without its key (or the reverse) cannot serve anything, and
@@ -489,7 +567,9 @@ OPTIONS:
                             command (ngrok, bore, frp, ...); its printed URL
                             is used. Implies authentication
         --relay <URL>       Attach to a self-hosted relay (dial out, no inbound
-                            port). Needs the relay's --enroll-token; implies
+                            port). Needs the relay's enrol token, from
+                            --enroll-token-file, SHELL_TUNNEL_ENROLL_TOKEN or
+                            --enroll-token (visible to `ps`); implies
                             authentication. The local port is chosen for you
                             unless -p says otherwise
         --device-name <N>   Claim a stable name on the relay, so the device URL
@@ -568,7 +648,12 @@ TLS OPTIONS (with `relay`):
 RELAY OPTIONS (with `relay`):
         --enroll-token <T>  Secret devices present to attach to this relay
                             (generated if unset). Distinct from --api-key, which
-                            is what callers present to a device
+                            is what callers present to a device. Anyone who can
+                            list processes on this machine can read it here
+        --enroll-token-file <FILE>
+                            Read the enrol token from this file instead
+                            (surrounding whitespace ignored). A device and
+                            `connect` take it too
         --public-base <URL> Public base URL of this relay. A URL with no port
                             uses this relay's listen port; name a port only when
                             a proxy remaps it [default: http://<bind address>]
@@ -586,8 +671,13 @@ ENVIRONMENT VARIABLES:
     SHELL_TUNNEL_PORT       Port, unless -p names one
     SHELL_TUNNEL_API_KEY    Adds an API key and turns auth on. Keys from the
                             config file stay valid alongside it
+    SHELL_TUNNEL_ENROLL_TOKEN
+                            The enrol token, unless --enroll-token or
+                            --enroll-token-file gives one
     SHELL_TUNNEL_LOG_LEVEL  Log level (overrides config)
     RUST_LOG                Alternative log level setting
+    SHELL_TUNNEL_API_KEY and SHELL_TUNNEL_ENROLL_TOKEN are not passed on to the
+    commands this server runs.
 
 EXAMPLES:
     # Start with defaults (localhost:3000, no auth)
@@ -646,6 +736,9 @@ pub enum ArgsError {
     UnexpectedArgument(String),
     /// Two mutually exclusive flags were given.
     Conflicting(&'static str, &'static str),
+    /// A flag or variable named a source that could not be used: its name,
+    /// then what went wrong.
+    Unreadable(&'static str, String),
 }
 
 impl std::fmt::Display for ArgsError {
@@ -664,6 +757,7 @@ impl std::fmt::Display for ArgsError {
             Self::Conflicting(a, b) => {
                 write!(f, "{} and {} cannot be used together", a, b)
             }
+            Self::Unreadable(name, why) => write!(f, "cannot read {name}: {why}"),
         }
     }
 }
@@ -769,6 +863,90 @@ mod tests {
         let result = parse_args_from(args(&["--host", "192.168.1.1", "--port", "9000"])).unwrap();
         assert_eq!(result.host.to_string(), "192.168.1.1");
         assert_eq!(result.port, 9000);
+    }
+
+    /// The token file, with what an editor leaves around it.
+    fn token_file(content: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("enroll-token");
+        std::fs::write(&path, content).expect("write token file");
+        (dir, path)
+    }
+
+    fn resolved(argv: &[&str], env: Option<&str>) -> Result<Args, ArgsError> {
+        let mut parsed = parse_args_from(args(argv))?;
+        parsed.resolve_enroll_token(env.map(OsString::from))?;
+        Ok(parsed)
+    }
+
+    #[test]
+    fn an_enrol_token_file_is_read_without_its_line_ending() {
+        let (_dir, path) = token_file("s3cret-token\r\n");
+        let parsed = resolved(&["--enroll-token-file", path.to_str().unwrap()], None).unwrap();
+        assert_eq!(parsed.enroll_token.as_deref(), Some("s3cret-token"));
+    }
+
+    #[test]
+    fn an_empty_enrol_token_file_is_refused_not_read_as_an_empty_token() {
+        let (_dir, path) = token_file(" \n");
+        let err = resolved(&["--enroll-token-file", path.to_str().unwrap()], None).unwrap_err();
+        assert!(
+            err.to_string().contains("the file is empty"),
+            "the refusal must say why: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_enrol_token_file_names_the_flag_and_the_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("no-such-file");
+        let err = resolved(&["--enroll-token-file", missing.to_str().unwrap()], None).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.starts_with("cannot read --enroll-token-file: "),
+            "{text}"
+        );
+        assert!(text.contains("no-such-file"), "{text}");
+    }
+
+    #[test]
+    fn the_enrol_token_flag_and_file_are_refused_together() {
+        let (_dir, path) = token_file("a");
+        let err = parse_args_from(args(&[
+            "--enroll-token",
+            "b",
+            "--enroll-token-file",
+            path.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ArgsError::Conflicting("--enroll-token", "--enroll-token-file")
+        ));
+    }
+
+    #[test]
+    fn the_enrol_token_comes_from_the_environment_when_no_flag_gives_it() {
+        let parsed = resolved(&["relay"], Some("from-env")).unwrap();
+        assert_eq!(parsed.enroll_token.as_deref(), Some("from-env"));
+        let parsed = resolved(&["relay"], Some("")).unwrap();
+        assert_eq!(
+            parsed.enroll_token, None,
+            "an empty variable counts as unset"
+        );
+    }
+
+    #[test]
+    fn a_flag_or_a_file_wins_over_the_environment() {
+        let parsed = resolved(&["--enroll-token", "from-flag"], Some("from-env")).unwrap();
+        assert_eq!(parsed.enroll_token.as_deref(), Some("from-flag"));
+        let (_dir, path) = token_file("from-file\n");
+        let parsed = resolved(
+            &["--enroll-token-file", path.to_str().unwrap()],
+            Some("from-env"),
+        )
+        .unwrap();
+        assert_eq!(parsed.enroll_token.as_deref(), Some("from-file"));
     }
 
     #[test]

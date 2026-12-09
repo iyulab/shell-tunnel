@@ -194,7 +194,16 @@ fn main() {
 /// starts here, once those blocking paths have returned. `stop` is how a
 /// service manager that asks rather than kills ends the process; a console
 /// run has none and ends the way it always has.
-fn serve(args: Args, stop: Option<Arc<tokio::sync::Notify>>) -> Exit {
+fn serve(mut args: Args, stop: Option<Arc<tokio::sync::Notify>>) -> Exit {
+    // Here rather than in `parse_args`: a Windows service has moved to its
+    // executable's folder by now (`winservice`), and a relative
+    // `--enroll-token-file` is meant from there, as `--audit-log` and a config
+    // file are. Read in `main`, it resolved against System32.
+    if let Err(e) = args.resolve_enroll_token(std::env::var_os(shell_tunnel::cli::ENROLL_TOKEN_ENV))
+    {
+        errln!("Error: {e}");
+        return Exit::FAILURE;
+    }
     // Only a service is known to be one here, and a refusal has to end it as a
     // failure the SCM records rather than by exiting under it.
     #[cfg(all(windows, feature = "self-update", feature = "relay-client"))]
@@ -295,7 +304,7 @@ async fn async_main(args: Args) -> shell_tunnel::Result<()> {
             let enroll_token = match args.enroll_token.clone() {
                 Some(token) => token,
                 None => {
-                    eprintln!("Configuration error: connect requires --enroll-token");
+                    eprintln!("Configuration error: connect requires --enroll-token (or --enroll-token-file, or SHELL_TUNNEL_ENROLL_TOKEN)");
                     std::process::exit(1);
                 }
             };
@@ -407,7 +416,7 @@ async fn async_main(args: Args) -> shell_tunnel::Result<()> {
     }
 
     if args.relay_url.is_some() && args.enroll_token.is_none() {
-        eprintln!("Configuration error: --relay requires --enroll-token");
+        eprintln!("Configuration error: --relay requires --enroll-token (or --enroll-token-file, or SHELL_TUNNEL_ENROLL_TOKEN)");
         std::process::exit(1);
     }
     if let Some(lines) = follow_refusal(&args, exposure.generated_key.is_some()) {
@@ -1802,7 +1811,7 @@ fn file_scope_is_the_whole_grant(auth_enabled: bool, capabilities: Option<&Capab
 /// Aligned to the fourteen columns the labels above it use, so it reads as a
 /// continuation of the line it qualifies rather than a new fact.
 fn generated_enroll_token_note() -> &'static str {
-    "              not saved: a restart generates a new one and every attached device's join line stops working. Pass --enroll-token to keep it across restarts."
+    "              not saved: a restart generates a new one and every attached device's join line stops working. Pass --enroll-token-file or --enroll-token to keep it across restarts."
 }
 
 /// The `API key:` banner line for a key this process generated, with the note

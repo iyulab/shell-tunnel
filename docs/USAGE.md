@@ -155,9 +155,9 @@ break is silent from the server's side:**
 
 | Leave it out | What breaks on restart |
 |---|---|
-| `-k <key>` | a new key is generated, and every existing caller gets `401`. The new key is only on the console, and the banner warns when it generated one. Behind a relay this is the quietest of the three: `--device-name` keeps the URL alive, so the address you handed out goes on answering — with `401` to everyone. |
+| `-k <key>` (and no `SHELL_TUNNEL_API_KEY` or configured key) | a new key is generated, and every existing caller gets `401`. The new key is only on the console, and the banner warns when it generated one. Behind a relay this is the quietest of the three: `--device-name` keeps the URL alive, so the address you handed out goes on answering — with `401` to everyone. |
 | `--device-name <n>` | defaults to the machine's name, which is stable — but if you set one, keep setting it, or the device URL moves |
-| `--enroll-token <t>` **on the relay** | a new one is generated and stored nowhere, so every attached device's join line stops working. The devices retry quietly in backoff; nothing says why. The relay's own banner warns when it generated one. |
+| `--enroll-token <t>` **on the relay** (or its file, or `SHELL_TUNNEL_ENROLL_TOKEN`) | a new one is generated and stored nowhere, so every attached device's join line stops working. The devices retry quietly in backoff; nothing says why. The relay's own banner warns when it generated one. |
 
 **Moving a device you started by hand into a service.** Start the service with the
 same `--device-name` while the hand-started process is still running: the relay gives
@@ -197,7 +197,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/shell-tunnel --relay https://relay.example.com:8443 --enroll-token st_... --relay-fingerprint sha256:... -k <key> --preset operator --audit-log /var/log/shell-tunnel.jsonl
+ExecStart=/usr/local/bin/shell-tunnel --relay https://relay.example.com:8443 --enroll-token-file /etc/shell-tunnel/enroll-token --relay-fingerprint sha256:... --preset operator --audit-log /var/log/shell-tunnel.jsonl
+# SHELL_TUNNEL_API_KEY=<key> — this file and the token file readable by the service account only
+EnvironmentFile=/etc/shell-tunnel/env
 Restart=always
 RestartSec=5
 # 3: another process took this device's name — restarting would take it back
@@ -210,7 +212,7 @@ WantedBy=multi-user.target
 
 ```powershell
 # Windows: a service via sc.exe, one line, quoted as one binPath
-sc.exe create shell-tunnel binPath= "\"C:\Program Files\shell-tunnel\shell-tunnel.exe\" --relay https://relay.example.com:8443 --enroll-token st_... --relay-fingerprint sha256:... -k <key> --preset operator" start= auto
+sc.exe create shell-tunnel binPath= "\"C:\Program Files\shell-tunnel\shell-tunnel.exe\" --relay https://relay.example.com:8443 --enroll-token-file C:\ProgramData\shell-tunnel\enroll-token --relay-fingerprint sha256:... -c C:\ProgramData\shell-tunnel\config.json --preset operator" start= auto
 sc.exe failure shell-tunnel reset= 86400 actions= restart/5000
 sc.exe failureflag shell-tunnel 1
 ```
@@ -245,20 +247,40 @@ devices](#finding-attached-devices)).
 <array>
   <string>/usr/local/bin/shell-tunnel</string>
   <string>--relay</string><string>https://relay.example.com:8443</string>
-  <string>--enroll-token</string><string>st_...</string>
-  <string>-k</string><string>&lt;key&gt;</string>
+  <string>--enroll-token-file</string><string>/usr/local/etc/shell-tunnel/enroll-token</string>
+  <string>-c</string><string>/usr/local/etc/shell-tunnel/config.json</string>
 </array>
 <key>KeepAlive</key><true/>
 ```
 
-**The enrolment token ends up in the service definition, in the clear.** The
-relay join flags are command line only — there is no `relay` section in the
-config file and no `SHELL_TUNNEL_RELAY_*` variable — so a unit file holds the
-secret where the process list shows it (`ps`, Task Manager) and where anyone who
-can read the unit can read it. The API key does not have this problem: put it in
-the config file or `SHELL_TUNNEL_API_KEY` and leave `-k` out. Until the join
-flags have the same options, restrict who can read the unit file, and treat the
-enrolment token as rotatable — a relay restarted with a new `--enroll-token`
+**Keep both secrets off the command line.** A process's arguments are readable
+by every account on the machine (`ps`, Task Manager), so `--enroll-token <t>` and
+`-k <key>` in a service definition publish them there. The examples above take
+the enrolment token from a file (`--enroll-token-file`, since 0.35.0 — the file's
+content with surrounding whitespace removed) and the API key from the
+environment or a config file (`security.auth.api_keys`, with `"enabled": true`).
+`SHELL_TUNNEL_ENROLL_TOKEN` works as well. Make those files readable by the
+service's account only; the point is lost if they are not.
+
+**The commands the device runs do not inherit either variable** (since 0.35.0).
+`SHELL_TUNNEL_API_KEY` and `SHELL_TUNNEL_ENROLL_TOKEN` are removed from the
+environment every command, named action and background process starts with, so
+a program that prints or logs its environment — and whatever a command leaves
+running — no longer carries them. Before 0.35.0 they were inherited. A request
+that sets one of them in its own `env` still gets the value it set, and any
+other variable in the server's environment is still inherited.
+
+This does not hide them from a caller who can read the server's files. A command
+runs as the server's account, which can read the server's own environment
+(`/proc/<pid>/environ` on Linux) and the token file, so a token holding `exec`
+can. So can a token holding only `fs.read`, when the file API reaches those
+files — and without `--fs-root` it reaches the whole machine. Keep the token file
+and the environment or config file outside `--fs-root`, and count `exec` and an
+unconfined `fs.read` as able to read both. What the removal does protect is
+output that shows the environment a program was given — a named action's, a
+background process's, a log's.
+
+Treat the enrolment token as rotatable — a relay restarted with a new token
 invalidates every device's join line at once, which is the recovery path as well
 as the hazard.
 
@@ -1735,7 +1757,8 @@ device (NAT) ──outbound──▶ relay (public) ◀──outbound── call
 shell-tunnel relay -H 0.0.0.0 -p 8443 --enroll-token <secret>
 ```
 
-Omit `--enroll-token` and one is generated and printed. `-H`/`-p` set the bind
+Give no enrolment token (`--enroll-token-file`, `SHELL_TUNNEL_ENROLL_TOKEN` or
+`--enroll-token`) and one is generated and printed. `-H`/`-p` set the bind
 address, as everywhere else. Terminate TLS in front of it — one line of Caddy is
 enough:
 
@@ -2278,7 +2301,7 @@ is involved to spend anything further.
 | `--cors-allow-any` | Allow any CORS origin, and, with authentication off, obey web pages of any origin ([§4](#web-pages-of-other-origins)) | `false` |
 | `--tunnel` | Publish via a Cloudflare quick tunnel | `false` |
 | `--tunnel-command <C>` | Publish by running your own tunnel client | - |
-| `--relay <URL>` | Attach to a relay (needs `--enroll-token`) | - |
+| `--relay <URL>` | Attach to a relay (needs its enrolment token: `--enroll-token-file`, `SHELL_TUNNEL_ENROLL_TOKEN`, or `--enroll-token`) | - |
 | `--device-name <N>` | Stable name to claim on the relay | this machine's name |
 | `--follow-relay-updates` | Update to the version the relay runs, from its release, once idle ([§2](#following-the-relays-version)). Needs `--relay`, a fixed API key, a writable executable directory, and — on a Windows service — a restart-on-failure policy | `false` |
 | `--allow-host <HOST>` | Also answer to this host name (repeatable) | local names, when loopback-bound and unpublished; no host checking otherwise |
@@ -2319,7 +2342,8 @@ still the thing to follow.
 
 | Option | Description | Default |
 |---|---|---|
-| `--enroll-token <T>` | Secret devices present to attach (not `--api-key`) | generated |
+| `--enroll-token <T>` | Secret devices present to attach (not `--api-key`). Visible to anyone who can list processes | generated |
+| `--enroll-token-file <FILE>` | Read the enrolment token from this file instead, surrounding whitespace removed (since 0.35.0). Refused together with `--enroll-token`; a device and `connect` take it too | - |
 | `--public-base <URL>` | Canonical public URL of the relay | derived from headers |
 | `--tls-self-signed` | Serve HTTPS with a generated certificate, reused across restarts — its names are fixed when it is generated ([§5](#tls-without-a-proxy)) | `false` |
 | `--tls-cert <FILE>` / `--tls-key <FILE>` | Serve HTTPS on the relay (given together) | `shell-tunnel-{cert,key}.pem` with `--tls-self-signed` |
@@ -2338,7 +2362,12 @@ and lasts one invocation), `--tunnel`/`--tunnel-command` (it publishes nothing),
 `relay` (that is the other subcommand). [§8](#8-failure-modes) quotes each refusal.
 
 Environment: `SHELL_TUNNEL_HOST`, `SHELL_TUNNEL_PORT`, `SHELL_TUNNEL_API_KEY`,
-`SHELL_TUNNEL_LOG_LEVEL`, `RUST_LOG`.
+`SHELL_TUNNEL_ENROLL_TOKEN`, `SHELL_TUNNEL_LOG_LEVEL`, `RUST_LOG`.
+
+`SHELL_TUNNEL_ENROLL_TOKEN` (since 0.35.0) is the enrolment token for a relay, a
+device or `connect`, unless `--enroll-token` or `--enroll-token-file` gives one;
+empty counts as unset. It and `SHELL_TUNNEL_API_KEY` are not passed on to the
+commands the server runs ([Surviving a reboot](#surviving-a-reboot)).
 
 `SHELL_TUNNEL_HOST` and `SHELL_TUNNEL_PORT` set the bind address and the port
 unless `-H` or `-p` names one, and a config file's `server.host`/`server.port`
@@ -2415,7 +2444,10 @@ startup rather than serving local-only.
 | `503 this device is restarting to finish an update; retry shortly` with `Retry-After: 30` | a device following its relay's version was idle and is swapping its binary ([§2](#following-the-relays-version)); `/health` still answers | retry after the header's delay — nothing was run |
 | `Configuration error: --follow-relay-updates …` (exit 1) | an update could not be applied by this start: no `--relay`, a build without self-update, a generated API key, an executable directory it cannot write, or a Windows service without a restart policy | the line after it names the fix |
 | device exits with status 4 (Windows), `restarting to finish an update` | an update was swapped in and the process ended so its supervisor starts the new binary | nothing — restart it, as the service's failure actions do. A device that stays down after this has no restart policy |
-| `Configuration error: connect requires --relay` — likewise `--enroll-token`, `--peer` | `connect` needs all three before it can do anything: which relay to join, the secret to join it with, and which attached device to forward to ([§5](#reaching-a-device-through-a-local-port-connect)) | supply the one it names. It reports them one at a time, in that order |
+| `Configuration error: connect requires --relay` — likewise `--enroll-token (or --enroll-token-file, or SHELL_TUNNEL_ENROLL_TOKEN)`, `--peer` | `connect` needs all three before it can do anything: which relay to join, the secret to join it with, and which attached device to forward to ([§5](#reaching-a-device-through-a-local-port-connect)) | supply the one it names. It reports them one at a time, in that order |
+| `Configuration error: --relay requires --enroll-token (or --enroll-token-file, or SHELL_TUNNEL_ENROLL_TOKEN)` (exit 1) | a device was given a relay but no enrolment token from any of the three | give it one — a file or the variable keeps it out of the process list |
+| `Error: cannot read --enroll-token-file: <path>: <reason>` (exit 1) | the file is missing or unreadable by this account, or `the file is empty` once whitespace is removed | fix the path or the file's permissions for the account the service runs as |
+| `Error: --enroll-token and --enroll-token-file cannot be used together` (exit 1) | both were given; nothing says which was meant | keep one. `SHELL_TUNNEL_ENROLL_TOKEN` alongside either is not an error — the flag wins |
 | `connect and -H/--host cannot be used together` | `connect` always binds loopback — nothing outside this machine dials the port it opens, so a bind address is not a choice it offers | drop `-H`. `-p` *is* accepted and pins the local port, which is otherwise OS-chosen ([§6](#6-cli-reference)) |
 | `connect and --device-name cannot be used together` | `connect` attaches as an unnamed device that exists for the one invocation; a stable name would name nothing worth addressing later | drop `--device-name`. The name that matters is `--peer`, the device being forwarded to |
 | `connect and --tunnel cannot be used together` — or `--relay and --tunnel …`, whichever conflict is reached first | `connect` reaches a device *through* a relay; it publishes nothing of its own, so there is nothing for a tunnel to publish | drop `--tunnel`/`--tunnel-command` |

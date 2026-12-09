@@ -2933,6 +2933,7 @@
             "maximum": 8388608
           },
           "env": {
+            "description": "Variables set on top of the environment the command inherits from the server. Since 0.35.0 it does not inherit SHELL_TUNNEL_API_KEY or SHELL_TUNNEL_ENROLL_TOKEN; naming one here sets it.",
             "type": "object",
             "additionalProperties": {
               "type": "string"
@@ -3828,6 +3829,7 @@
             "type": "string"
           },
           "env": {
+            "description": "Variables set on top of the environment the command inherits from the server. Since 0.35.0 it does not inherit SHELL_TUNNEL_API_KEY or SHELL_TUNNEL_ENROLL_TOKEN; naming one here sets it.",
             "type": "object",
             "additionalProperties": {
               "type": "string"

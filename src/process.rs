@@ -332,14 +332,35 @@ pub(crate) fn shell_command(command_line: &str) -> OsCommand {
         // bearing: raw arguments are concatenated verbatim, so `/c` and the
         // command must be separated here or they arrive as one token.
         c.raw_arg("/c ").raw_arg(command_line);
-        c
+        without_server_secrets(c)
     }
     #[cfg(unix)]
     {
         let mut c = OsCommand::new("/bin/sh");
         c.arg("-c").arg(command_line);
-        c
+        without_server_secrets(c)
     }
+}
+
+/// Remove this server's own secrets from what `c` inherits.
+///
+/// A command started here inherits the server's environment, and the server
+/// may have been given its API key or enrol token there
+/// ([`crate::cli::SERVER_SECRET_ENV`]). Before this a named action, a program
+/// that prints its environment, or anything a command left running carried the
+/// key. It is not a boundary against a caller who can read the server's files:
+/// a command runs as the server's account, and `exec` — or `fs.read` where the
+/// file API reaches them — reads the server's environment (`/proc/<pid>/environ`)
+/// and the token file directly.
+///
+/// Applied by both builders, which every command, action and background
+/// process goes through. A value a request sets explicitly is applied after
+/// this and still reaches the command.
+fn without_server_secrets(mut c: OsCommand) -> OsCommand {
+    for name in crate::cli::SERVER_SECRET_ENV {
+        c.env_remove(name);
+    }
+    c
 }
 
 /// Build a command that runs `argv[0]` with the rest of `argv` as its
@@ -357,13 +378,39 @@ pub(crate) fn direct_command(argv: &[String]) -> Option<OsCommand> {
     let (program, args) = argv.split_first()?;
     let mut c = OsCommand::new(program);
     c.args(args);
-    Some(c)
+    Some(without_server_secrets(c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    /// Both builders drop the server's secrets from what a child inherits.
+    ///
+    /// Structural on purpose: the behavioural check (a child of a running
+    /// server prints nothing for the variable) needs the variable set in the
+    /// *server's* environment, which a test cannot do to its own process
+    /// without racing every other test reading it. `tests/secret_env.rs`
+    /// does it to a spawned server instead.
+    #[test]
+    fn neither_builder_passes_the_server_secrets_on() {
+        let direct = direct_command(&["program".to_string()]).expect("non-empty argv");
+        for cmd in [shell_command("echo"), direct] {
+            let removed: Vec<_> = cmd
+                .get_envs()
+                .filter(|(_, value)| value.is_none())
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect();
+            for name in crate::cli::SERVER_SECRET_ENV {
+                assert!(
+                    removed.iter().any(|r| r == name),
+                    "{name} must be removed from {:?}; removed: {removed:?}",
+                    cmd.get_program()
+                );
+            }
+        }
+    }
 
     #[test]
     fn shell_command_runs_a_trivial_command() {

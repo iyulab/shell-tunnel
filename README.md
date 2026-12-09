@@ -101,6 +101,10 @@ shell-tunnel --relay https://relay.example.com:8443 --enroll-token st_… \
              --relay-fingerprint sha256:… -k my-api-key --preset operator
 ```
 
+Run as a service, give the two secrets as `--enroll-token-file <file>` and
+`SHELL_TUNNEL_API_KEY` instead: arguments are visible to every account that can list
+processes. The commands the device runs do not inherit either variable.
+
 **From anywhere** — the target is now reachable at `/d/<name>`:
 
 ```bash
