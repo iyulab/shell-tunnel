@@ -2781,7 +2781,8 @@
                 "additionalProperties": false,
                 "properties": {
                   "label": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 200
                   }
                 }
               }
@@ -2826,7 +2827,7 @@
             }
           },
           "422": {
-            "description": "`invalid-body`: a field this server does not take, or of the wrong type.",
+            "description": "`invalid-body`: a field this server does not take, or of the wrong type. `label-too-long`: the label is over 200 characters.",
             "content": {
               "application/json": {
                 "schema": {

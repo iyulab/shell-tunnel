@@ -45,6 +45,7 @@ fn answer(error: &CheckpointError) -> (StatusCode, &'static str) {
         CheckpointError::Busy => (StatusCode::CONFLICT, "checkpoint-busy"),
         CheckpointError::NotFound => (StatusCode::NOT_FOUND, "checkpoint-not-found"),
         CheckpointError::BadId => (StatusCode::BAD_REQUEST, "bad-id"),
+        CheckpointError::LabelTooLong => (StatusCode::UNPROCESSABLE_ENTITY, "label-too-long"),
         CheckpointError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "checkpoint-failed"),
     }
 }
@@ -55,6 +56,9 @@ fn refusal(error: &CheckpointError) -> Response {
 }
 
 /// Run a call that touches the disk off the async runtime.
+///
+/// What it did is recorded in `work` too, not after this returns: the work runs
+/// to its end when the caller hangs up, and nothing after the `await` does.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, CheckpointError> + Send + 'static,
 ) -> Result<T, CheckpointError> {
@@ -130,21 +134,23 @@ pub async fn create(State(state): State<AppState>, identity: Caller, body: Bytes
     let caller = identity.clone();
     let started = Instant::now();
     let accepted = blocking(move || {
-        checkpoints.create(label, move |done| {
+        let outcome = Arc::clone(&audit);
+        let accepted = checkpoints.create(label, move |done| {
             let took = started.elapsed().as_millis() as u64;
-            record_outcome(&audit, caller, done, took);
-        })
+            record_outcome(&outcome, caller, done, took);
+        });
+        if let Err(error) = &accepted {
+            let (status, code) = answer(error);
+            audit.record(
+                event(CREATE_REFUSED, identity, CREATE_ROUTE).with_denial(status.as_u16(), code),
+            );
+        }
+        accepted
     })
     .await;
     match accepted {
         Ok(summary) => (StatusCode::ACCEPTED, Json(summary)).into_response(),
-        Err(error) => {
-            let (status, code) = answer(&error);
-            state.audit.record(
-                event(CREATE_REFUSED, identity, CREATE_ROUTE).with_denial(status.as_u16(), code),
-            );
-            refusal(&error)
-        }
+        Err(error) => refusal(&error),
     }
 }
 
@@ -174,23 +180,27 @@ pub async fn delete(
         return not_enabled();
     };
     let identity = identity.map(|axum::Extension(id)| id);
-    let target = id.clone();
-    let removed = blocking(move || checkpoints.delete(&target)).await;
-    // An id of the wrong shape is whatever the caller sent; it is not copied
-    // into the trail.
-    let named = (removed != Err(CheckpointError::BadId)).then_some(id);
-    let (kind, refused) = match &removed {
-        Ok(()) => (DELETE, None),
-        Err(error) => (DELETE_REFUSED, Some(answer(error))),
-    };
-    let mut record = event(kind, identity, DELETE_ROUTE);
-    if let Some(id) = named {
-        record = record.with_checkpoint(id);
-    }
-    if let Some((status, code)) = refused {
-        record = record.with_denial(status.as_u16(), code);
-    }
-    state.audit.record(record);
+    let audit = Arc::clone(&state.audit);
+    let removed = blocking(move || {
+        let removed = checkpoints.delete(&id);
+        // An id of the wrong shape is whatever the caller sent; it is not
+        // copied into the trail.
+        let named = (removed != Err(CheckpointError::BadId)).then_some(id);
+        let (kind, refused) = match &removed {
+            Ok(()) => (DELETE, None),
+            Err(error) => (DELETE_REFUSED, Some(answer(error))),
+        };
+        let mut record = event(kind, identity, DELETE_ROUTE);
+        if let Some(id) = named {
+            record = record.with_checkpoint(id);
+        }
+        if let Some((status, code)) = refused {
+            record = record.with_denial(status.as_u16(), code);
+        }
+        audit.record(record);
+        removed
+    })
+    .await;
     match removed {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => refusal(&error),

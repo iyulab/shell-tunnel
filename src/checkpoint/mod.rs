@@ -74,6 +74,12 @@ pub enum OpenError {
     },
 }
 
+/// The longest label a checkpoint takes, in characters.
+///
+/// A label is repeated in every listing and kept in the record, which the
+/// limit on saved content does not count.
+pub const MAX_LABEL_CHARS: usize = 200;
+
 /// Why a request about a checkpoint was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CheckpointError {
@@ -83,6 +89,8 @@ pub enum CheckpointError {
     NotFound,
     #[error("that is not a checkpoint id")]
     BadId,
+    #[error("a label is at most {MAX_LABEL_CHARS} characters")]
+    LabelTooLong,
     #[error("the store could not be used: {0}")]
     Io(String),
 }
@@ -332,6 +340,12 @@ impl Checkpoints {
     /// Reserve the job slot for a new checkpoint. Nothing is saved until
     /// [`Job::run`]; a job dropped without running reads as interrupted.
     pub fn begin(&self, label: Option<String>) -> Result<Job, CheckpointError> {
+        if label
+            .as_ref()
+            .is_some_and(|label| label.chars().count() > MAX_LABEL_CHARS)
+        {
+            return Err(CheckpointError::LabelTooLong);
+        }
         let mut locked = self.inner.lock();
         if locked.slot.is_some() {
             return Err(CheckpointError::Busy);

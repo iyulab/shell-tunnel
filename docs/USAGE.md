@@ -1384,7 +1384,7 @@ else, and a store another running server is using.
 
 | Method | Path | Answer |
 |---|---|---|
-| `POST` | `/api/v1/checkpoints` — body `{"label":"…"}`, or none | `202` and the checkpoint, `state: "creating"` |
+| `POST` | `/api/v1/checkpoints` — body `{"label":"…"}` (at most 200 characters), or none | `202` and the checkpoint, `state: "creating"` |
 | `GET` | `/api/v1/checkpoints` | `{"checkpoints":[…]}`, newest first |
 | `GET` | `/api/v1/checkpoints/{id}` | one checkpoint |
 | `DELETE` | `/api/v1/checkpoints/{id}` | `204`; content other checkpoints use stays |
@@ -1801,7 +1801,7 @@ capability token is the access control — withhold `exec` to deny execution.
 | `process.stdin` | bytes written to a background process's stdin | `process_id`, `bytes` — never what was written |
 | `process.signal` | a signal sent | `process_id`, `reason` (`terminate`, `kill`, `interrupt`) |
 | `checkpoint.create` | a checkpoint finished, saved or failed (§3.5) | `checkpoint_id`, `duration_ms`; `entries` (files saved) and `bytes` when it is ready; `reason` (`io`, `interrupted`) when it failed |
-| `checkpoint.create.refused` | a checkpoint was not taken: another job was running, or it did not fit | `status` and `reason` (`checkpoint-busy`) for the refused request; `checkpoint_id` and `reason` (`store-full`) for one that did not fit |
+| `checkpoint.create.refused` | a checkpoint was not taken: another job was running, its label was too long, or it did not fit | `status` and `reason` (`checkpoint-busy`, `label-too-long`, `checkpoint-failed`) for the refused request; `checkpoint_id` and `reason` (`store-full`) for one that did not fit |
 | `checkpoint.delete` | a checkpoint was removed on request. Removal to stay within the limits writes nothing, and neither does listing or reading checkpoints | `checkpoint_id` |
 | `checkpoint.delete.refused` | a removal was refused | `status`, `reason` (`checkpoint-busy`, `checkpoint-not-found`, `bad-id`, `checkpoint-failed`), `checkpoint_id` (not for `bad-id`) |
 | `process.delete` | a handle removed | `process_id`, `reason` (`ended` when its process was still running and was ended, `removed` when it had exited, `server-stopping` for each process a server stop ends) |
@@ -2595,6 +2595,7 @@ startup rather than serving local-only.
 | `Configuration error: …--checkpoint-…` or `checkpoints cannot be set up: …` (exit 2) | the folder or the store is placed or owned in a way §3.5 refuses, or the store is in use | the line says which |
 | `501 checkpoints-not-enabled` | this server was started without `--checkpoint-root` | start it with the flags, or do without |
 | `409 checkpoint-busy` | a checkpoint is being saved or removed | poll the running one and send again; nothing was started |
+| `422 label-too-long` | a checkpoint's label is over 200 characters | shorten it; nothing was started |
 | `relay refused this connection: HTTP 429` | the relay is rate limiting this device's **address**, not rejecting the device | transient — the device keeps retrying and attaches once the address is under the limit. If it persists, something else on this outbound address is spending the relay's per-address budget: raise the relay's limit, or give the device an address of its own |
 | `could not open a data connection to the relay: the relay answered HTTP 429 …` (device log, `WARN`) | same cause, on a replacement data connection: the device stays attached but cannot refill its pool, so callers get `503` | same remedy. Before 0.25.0 a caller sharing the device's address caused this with nothing but its own upload, and the line was `debug` only |
 | `could not open a data connection to the relay: <reason>. Requests to this device answer 503 while none is waiting` (device log, `WARN`) | a replacement data connection failed for the reason named — `could not connect`, `the TLS handshake failed`, `the relay refused the upgrade: HTTP <status>`, `the handshake failed`, `no answer from the relay within <time>`. The device stays attached but cannot refill its pool, so callers get `503 no data connection available`. Said once per distinct reason a minute, with `(N more like it since the last report)` | fix what the reason names. Before this release every reason but `429` was `debug` only, so a device could answer `503` for as long as the cause lasted while its log said it was attached |

@@ -439,3 +439,64 @@ async fn only_a_token_granted_checkpoint_may_call_it() {
         assert_eq!(status, StatusCode::OK);
     }
 }
+
+/// The removal runs to its end whether or not anyone waits for the answer, so
+/// its line in the trail may not depend on the caller still being there.
+#[tokio::test]
+async fn a_removal_is_recorded_when_its_caller_is_gone() {
+    let api = Api::new();
+    let done = api.created().await;
+    let id = done["id"].as_str().expect("id");
+    api.trail(1).await;
+
+    // Polled once, which starts the removal, and then dropped.
+    let _ = futures_util::FutureExt::now_or_never(api.call(
+        Method::DELETE,
+        &format!("/api/v1/checkpoints/{id}"),
+        None,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !api.checkpoints().list().is_empty() {
+        assert!(Instant::now() < deadline, "the removal never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let lines = api.trail(2).await;
+    assert_eq!(lines[1]["kind"], "checkpoint.delete");
+    assert_eq!(lines[1]["checkpoint_id"], id);
+}
+
+/// A label is repeated in every listing and kept in the store, outside the
+/// limit on saved content, so it has a limit of its own. Counted in characters:
+/// the same limit for every script.
+#[tokio::test]
+async fn a_label_past_the_limit_is_refused_and_recorded() {
+    let api = Api::new();
+
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/api/v1/checkpoints",
+            Some(json!({ "label": "가".repeat(201) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "label-too-long");
+    assert!(api.checkpoints().list().is_empty());
+
+    let longest = "가".repeat(200);
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/api/v1/checkpoints",
+            Some(json!({ "label": longest })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["label"], longest);
+
+    let lines = api.trail(2).await;
+    assert_eq!(lines[0]["kind"], "checkpoint.create.refused");
+    assert_eq!(lines[0]["reason"], "label-too-long");
+    assert_eq!(lines[0]["status"], 422);
+}
