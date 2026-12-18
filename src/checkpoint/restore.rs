@@ -1,13 +1,23 @@
-//! What bringing the folder back to a checkpoint would change.
+//! Bringing the folder back to a checkpoint, or saying what that would change.
 //!
 //! The folder as it is now is recorded by the same rules a checkpoint follows,
 //! and the two records are compared. Whatever either of them could not hold is
 //! left alone and listed: nothing of which there is no copy may be removed.
+//!
+//! So a restore starts by taking a checkpoint, changes only what that one
+//! holds, and reads each file once more before it goes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::path::Path;
 
-use super::store::{Entry, Objects, Record};
-use super::{create, Failed, FailedReason, Inner, Kept, KeptReason, Outcome, Restore, Skipped};
+use super::place::{self, Parent};
+use super::store::{Entry, LinkKind, Record, Store};
+use super::walk::{walk, Found};
+use super::{
+    create, Failed, FailedReason, Inner, Kept, KeptReason, Outcome, Progress, Restore, Restoring,
+    Skipped, State,
+};
 
 /// The changes that turn one record into another.
 #[derive(Debug, Default)]
@@ -22,13 +32,8 @@ pub(super) struct Plan<'a> {
 /// Say what a restore would do, changing neither the folder nor the store.
 pub(super) fn rehearse(inner: &Inner, target: &Record, paths: Option<&[String]>) -> Restore {
     let mut result = Restore {
-        outcome: Outcome::Completed,
         dry_run: true,
-        written: 0,
-        removed: 0,
-        kept: Vec::new(),
-        failed: Vec::new(),
-        message: None,
+        ..Restore::default()
     };
     let (now, left_out) = match create::survey(inner) {
         Ok(seen) => seen,
@@ -44,8 +49,9 @@ pub(super) fn rehearse(inner: &Inner, target: &Record, paths: Option<&[String]>)
         &target.entries,
         &target.summary.skipped,
         paths,
+        inner.can_link,
     );
-    result.failed = damaged(&plan, &inner.lock().shelf.objects);
+    result.failed = damaged(&plan, &inner.store);
     if !result.failed.is_empty() {
         result.outcome = Outcome::Failed;
     }
@@ -55,37 +61,299 @@ pub(super) fn rehearse(inner: &Inner, target: &Record, paths: Option<&[String]>)
     result
 }
 
+/// Bring the folder back to `target`, after saving it as it is.
+pub(super) fn run(
+    running: &mut Restoring,
+    mut target: Record,
+    paths: Option<&[String]>,
+) -> Restore {
+    let inner = std::sync::Arc::clone(&running.inner);
+    let mut result = Restore::default();
+    let id = target.summary.id.clone();
+    let before = match save_first(&inner, &id, &mut result) {
+        Ok(before) => before,
+        Err(why) => return stopped(result, format!("{why}; nothing was changed")),
+    };
+    let plan = compare(
+        &before.entries,
+        &before.summary.skipped,
+        &target.entries,
+        &target.summary.skipped,
+        paths,
+        inner.can_link,
+    );
+    // Asked of everything before anything changes: not starting is better than
+    // a folder that is half one thing and half the other.
+    result.failed = damaged(&plan, &inner.store);
+    if !result.failed.is_empty() {
+        let why = "the store no longer holds all of the content whole; nothing was changed";
+        return stopped(result, why.to_string());
+    }
+    let begun = Restore {
+        outcome: Outcome::Interrupted,
+        message: Some(
+            "it was cut short, so the folder may be partly changed; restore auto_checkpoint_id to undo it, or this checkpoint again to finish it"
+                .to_string(),
+        ),
+        ..result.clone()
+    };
+    if let Err(e) = inner.store.begin_restore(&id, &begun) {
+        return stopped(
+            result,
+            format!("the store could not be written: {e}; nothing was changed"),
+        );
+    }
+    running.begun = Some(begun);
+
+    apply(&inner, &plan, &before.entries, &mut result);
+    result.kept = plan.kept;
+
+    // Kept with the checkpoint, so that it can still be read after a restart.
+    target.summary.restore = Some(result.clone());
+    let recorded = inner
+        .store
+        .write_record(&target)
+        .and_then(|()| inner.store.end_restore(&id));
+    if let Err(e) = recorded {
+        tracing::warn!("the result of restoring checkpoint {id} could not be recorded: {e}");
+    }
+    result
+}
+
+fn stopped(mut result: Restore, why: String) -> Restore {
+    result.outcome = Outcome::Failed;
+    result.message = Some(why);
+    result
+}
+
+/// Take the checkpoint that makes a restore to `target` reversible, sparing
+/// `target` itself whatever the limits say.
+fn save_first(inner: &Inner, target: &str, result: &mut Restore) -> Result<Record, String> {
+    let started = inner.start_auto().map_err(|e| e.to_string())?;
+    result.auto_checkpoint_id = Some(started.id.clone());
+    let saved = create::run(inner, &started, &Progress::default(), Some(target));
+    if saved.state != State::Ready {
+        let why = saved.failure.map(|f| f.message).unwrap_or_default();
+        return Err(format!("the folder could not be saved first: {why}"));
+    }
+    inner
+        .store
+        .read_record(&started.id)
+        .map_err(|e| format!("the folder was saved, but that cannot be read back: {e}"))
+}
+
 /// The files whose content the store no longer has whole.
-fn damaged(plan: &Plan<'_>, objects: &Objects) -> Vec<Failed> {
-    plan.write
+fn damaged(plan: &Plan<'_>, store: &Store) -> Vec<Failed> {
+    let mut whole: HashSet<&str> = HashSet::new();
+    let is_whole = |hash: &String| {
+        File::open(store.object_path(hash))
+            .and_then(|mut object| place::copy(&mut object, &mut std::io::sink()))
+            .is_ok_and(|found| found == *hash)
+    };
+    let mut failed = Vec::new();
+    for entry in &plan.write {
+        for hash in entry.objects() {
+            if whole.contains(hash.as_str()) {
+                continue;
+            }
+            if is_whole(hash) {
+                whole.insert(hash);
+                continue;
+            }
+            failed.push(Failed {
+                path: entry.path().to_string(),
+                reason: FailedReason::Damaged,
+            });
+            break;
+        }
+    }
+    failed
+}
+
+/// Carry the plan out. `now` is the folder as it was just saved.
+fn apply(inner: &Inner, plan: &Plan<'_>, now: &[Entry], result: &mut Restore) {
+    let mark = result.auto_checkpoint_id.clone().unwrap_or_default();
+    let mut hand = Hand {
+        root: &inner.root,
+        mark: &mark,
+        at: None,
+    };
+    let mut failed: BTreeMap<&str, FailedReason> = BTreeMap::new();
+    let going: HashSet<&str> = plan.remove.iter().map(|e| e.path()).collect();
+    let staying: HashMap<&str, &Entry> = now
         .iter()
-        .filter_map(|entry| match entry {
-            Entry::File {
-                path,
-                stamp,
-                objects: names,
-                ..
-            } => {
-                let held: u64 = names.iter().map(|hash| objects.size(hash)).sum();
-                let whole = names.iter().all(|hash| objects.contains(hash)) && held == stamp.size;
-                (!whole).then(|| Failed {
-                    path: path.clone(),
-                    reason: FailedReason::Damaged,
+        .map(|entry| (entry.path(), entry))
+        .filter(|(path, _)| !going.contains(path))
+        .collect();
+
+    // Unix: what is in a directory changes only if its owner may write to it.
+    // Those that go, or get other permissions anyway, are opened up first.
+    let kept_dirs = plan.write.iter().filter_map(|e| staying.get(e.path()));
+    let mut dirs: Vec<&Entry> = plan.remove.iter().chain(kept_dirs).copied().collect();
+    dirs.sort_by_key(|entry| entry.path());
+    for entry in dirs {
+        if let Entry::Dir {
+            path,
+            mode: Some(mode),
+        } = entry
+        {
+            if mode & 0o700 != 0o700 {
+                // What this would have made possible fails by itself.
+                let _ = hand.at(path, |parent, name| parent.set_dir_mode(name, mode | 0o700));
+            }
+        }
+    }
+
+    // What is in a directory comes after it, so backwards is from the inside
+    // out.
+    for entry in plan.remove.iter().rev() {
+        let removed = hand.at(entry.path(), |parent, name| match entry {
+            Entry::Dir { .. } => parent.remove_dir(name),
+            Entry::File { .. } => parent.remove_file(name, only_object(entry)?),
+            Entry::Link { target, .. } => parent.remove_link(name, target),
+        });
+        match removed {
+            Ok(()) => result.removed += 1,
+            Err(reason) => {
+                failed.insert(entry.path(), reason);
+            }
+        }
+    }
+
+    let mut modes = Vec::new();
+    for entry in &plan.write {
+        let there = staying.get(entry.path()).copied();
+        let written = hand.at(entry.path(), |parent, name| match entry {
+            Entry::Dir { .. } if there.is_some() => Ok(()),
+            Entry::Dir { .. } => parent.make_dir(name),
+            Entry::Link { target, kind, .. } => parent.make_link(name, target, *kind),
+            Entry::File { mode, objects, .. } => {
+                let replacing = there.map(only_object).transpose()?;
+                parent.put_file(name, replacing, *mode, &mut |file| {
+                    fill(&inner.store, objects, file)
                 })
             }
-            _ => None,
+        });
+        match (written, entry) {
+            (Ok(()), Entry::Dir { mode, .. }) => modes.push((entry.path(), *mode)),
+            (Ok(()), _) => result.written += 1,
+            (Err(reason), _) => {
+                // Why it could not make way says more than that it did not.
+                failed.entry(entry.path()).or_insert(reason);
+            }
+        }
+    }
+
+    // Last, and from the inside out: one that may not be written to could not
+    // have been filled.
+    for (path, mode) in modes.into_iter().rev() {
+        let set = match mode {
+            Some(mode) => hand.at(path, |parent, name| parent.set_dir_mode(name, mode)),
+            None => Ok(()),
+        };
+        match set {
+            Ok(()) => result.written += 1,
+            Err(reason) => {
+                failed.insert(path, reason);
+            }
+        }
+    }
+
+    if !failed.is_empty() {
+        result.outcome = Outcome::Failed;
+    }
+    result.failed = failed
+        .into_iter()
+        .map(|(path, reason)| Failed {
+            path: path.to_string(),
+            reason,
         })
-        .collect()
+        .collect();
+}
+
+/// The directory last worked in, held until work moves to another.
+struct Hand<'a> {
+    root: &'a Path,
+    mark: &'a str,
+    at: Option<(String, Parent)>,
+}
+
+impl Hand<'_> {
+    fn at(
+        &mut self,
+        path: &str,
+        work: impl FnOnce(&Parent, &str) -> Result<(), FailedReason>,
+    ) -> Result<(), FailedReason> {
+        let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if !matches!(&self.at, Some((held, _)) if held == directory) {
+            // Let go first: the next step may be to remove it.
+            self.at = None;
+            let parent = Parent::hold(self.root, directory, self.mark)?;
+            self.at = Some((directory.to_string(), parent));
+        }
+        match &self.at {
+            Some((_, parent)) => work(parent, name),
+            None => Err(FailedReason::Io),
+        }
+    }
+}
+
+/// The hash a file is checked against before it goes.
+fn only_object(entry: &Entry) -> Result<&str, FailedReason> {
+    match entry.objects() {
+        [hash] => Ok(hash),
+        _ => Err(FailedReason::Io),
+    }
+}
+
+/// Write the content, making sure it still is what was saved.
+fn fill(store: &Store, objects: &[String], file: &mut File) -> Result<(), FailedReason> {
+    for hash in objects {
+        let mut object = File::open(store.object_path(hash)).map_err(|_| FailedReason::Damaged)?;
+        if place::copy(&mut object, file)? != *hash {
+            return Err(FailedReason::Damaged);
+        }
+    }
+    Ok(())
+}
+
+/// Remove the file a restore that was cut short was writing.
+pub(super) fn reclaim(root: &Path, mark: &str) -> std::io::Result<()> {
+    let part = place::part_name(mark);
+    let mut left = Vec::new();
+    walk(root, &mut Vec::new(), |found, _| {
+        if let Found::File { path, .. } = found {
+            if path.rsplit('/').next() == Some(&part) {
+                left.push(path);
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })?;
+    let mut hand = Hand {
+        root,
+        mark,
+        at: None,
+    };
+    for path in left {
+        if let Err(reason) = hand.at(&path, |parent, name| parent.discard(name)) {
+            tracing::warn!(
+                "{path}, left by a restore that was cut short, could not be removed: {reason:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Compare the folder `now` with `target`, each given with what it left out,
-/// within `paths` when there are any.
+/// within `paths` when there are any. Where symbolic links cannot be made, one
+/// that would change is left alone: neither it nor its going could be undone.
 pub(super) fn compare<'a>(
     now: &'a [Entry],
     now_left_out: &[Skipped],
     target: &'a [Entry],
     target_left_out: &[Skipped],
     paths: Option<&[String]>,
+    can_link: bool,
 ) -> Plan<'a> {
     let in_scope = |path: &str| paths.map_or(true, |all| all.iter().any(|p| covers(p, path)));
     // A path left out also stands for everything under it.
@@ -97,6 +365,18 @@ pub(super) fn compare<'a>(
     let (present, wanted) = (by_path(now), by_path(target));
 
     let mut kept: BTreeMap<String, KeptReason> = BTreeMap::new();
+    for entry in now
+        .iter()
+        .chain(target)
+        .filter(|e| !can_link && is_symlink(e))
+    {
+        let path = entry.path();
+        let stays = matches!((present.get(path), wanted.get(path)),
+            (Some(a), Some(b)) if same(a, b));
+        if in_scope(path) && !stays {
+            kept.insert(path.to_string(), KeptReason::LinkPrivilege);
+        }
+    }
     for (left_out, reason) in [
         (target_left_out, KeptReason::NotInCheckpoint),
         // Last, so that it is the reason given for a path in both.
@@ -174,6 +454,10 @@ pub(super) fn compare<'a>(
             .map(|(path, reason)| Kept { path, reason })
             .collect(),
     }
+}
+
+fn is_symlink(entry: &Entry) -> bool {
+    matches!(entry, Entry::Link { kind, .. } if *kind != LinkKind::Junction)
 }
 
 /// Whether `path` is `above` or lies under it.
@@ -276,7 +560,14 @@ mod tests {
     ) -> Seen {
         let paths: Option<Vec<String>> =
             paths.map(|all| all.iter().map(|p| p.to_string()).collect());
-        let plan = compare(now, now_left_out, target, target_left_out, paths.as_deref());
+        let plan = compare(
+            now,
+            now_left_out,
+            target,
+            target_left_out,
+            paths.as_deref(),
+            true,
+        );
         let names = |entries: &[&Entry]| entries.iter().map(|e| e.path().to_string()).collect();
         (
             names(&plan.write),
@@ -426,6 +717,33 @@ mod tests {
             plan(&now, &[], &target, &[], Some(&["ab"])),
             seen(&[], &["ab", "ab/x"], &[]),
             "a name that only starts alike is another path"
+        );
+    }
+
+    /// Removing one could not be undone either.
+    #[test]
+    fn where_links_cannot_be_made_one_that_would_change_is_left_alone() {
+        let now = [
+            dir("d"),
+            link("d/new", "x"),
+            file("f", "1"),
+            link("same", "x"),
+        ];
+        let target = [link("f", "x"), link("same", "x")];
+        let plan = compare(&now, &[], &target, &[], None, false);
+        assert!(plan.write.is_empty() && plan.remove.is_empty(), "{plan:?}");
+        let kept: Vec<_> = plan
+            .kept
+            .iter()
+            .map(|k| (k.path.as_str(), k.reason))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("d", KeptReason::HoldsKept),
+                ("d/new", KeptReason::LinkPrivilege),
+                ("f", KeptReason::LinkPrivilege),
+            ]
         );
     }
 

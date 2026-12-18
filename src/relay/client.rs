@@ -154,6 +154,10 @@ pub struct RelayClientConfig {
     /// other half of the same secret. `None` sends nothing, and the local
     /// server then counts the hop like any client; `connect`'s local proxy
     /// never talks to a server of its own and leaves it unset.
+    ///
+    /// Set `activity` too when the local server keeps checkpoints: a restore
+    /// asked for through a marked hop expects to be counted there as well, and
+    /// is refused as `not-quiescent` when it is not.
     pub local_hop_token: Option<String>,
     /// The local server's count of work in flight, so that a response this
     /// client is still streaming to the relay counts as work.

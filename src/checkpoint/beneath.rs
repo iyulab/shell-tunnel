@@ -20,6 +20,19 @@ pub(super) fn open_file(root: &Path, location: &Path) -> Result<File, SkipReason
     }
 }
 
+/// Open the directory at `directory` the same way. `None` when a step of the
+/// path is a link, or not a directory.
+#[cfg(unix)]
+pub(super) fn open_dir(root: &Path, directory: &Path) -> std::io::Result<Option<File>> {
+    imp::walk_down(root, directory, libc::O_DIRECTORY)
+}
+
+/// Where what `file` holds is, in the form `canonicalize` gives.
+#[cfg(windows)]
+pub(super) fn final_path(file: &File) -> std::io::Result<std::path::PathBuf> {
+    imp::final_path(file)
+}
+
 /// Whether `directory` is still reached from `root` through no link. Asked after
 /// listing it: names read through a swapped directory are not the folder's.
 pub(super) fn is_inside(root: &Path, directory: &Path) -> bool {
@@ -73,7 +86,11 @@ mod imp {
 
     /// Open `location` one component at a time, each relative to the directory
     /// just opened and none of them followed if it is a link.
-    fn walk_down(root: &Path, location: &Path, last: libc::c_int) -> io::Result<Option<File>> {
+    pub(super) fn walk_down(
+        root: &Path,
+        location: &Path,
+        last: libc::c_int,
+    ) -> io::Result<Option<File>> {
         let outside = || io::Error::other("the path is not inside the folder");
         let relative = location.strip_prefix(root).map_err(|_| outside())?;
         let mut at = OpenOptions::new()
@@ -212,7 +229,7 @@ mod imp {
     }
 
     /// The path of what `file` holds, in the form `canonicalize` gives.
-    fn final_path(file: &File) -> io::Result<PathBuf> {
+    pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
         let mut buffer = vec![0_u16; 512];
         loop {
             // SAFETY: the handle is open, and the buffer is as long as said.

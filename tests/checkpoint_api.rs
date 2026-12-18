@@ -444,6 +444,42 @@ async fn only_a_token_granted_checkpoint_may_call_it() {
     }
 }
 
+/// Bringing the folder back is one thing, and ending what others run another.
+#[tokio::test]
+async fn ending_processes_for_a_restore_takes_the_capability_to_end_them() {
+    let api = Api::new();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    let sleep = if cfg!(windows) {
+        "ping -n 60 127.0.0.1"
+    } else {
+        "sleep 60"
+    };
+    let start = json!({ "command": sleep });
+    let (status, _) = api
+        .call(Method::POST, "/api/v1/processes", Some(start))
+        .await;
+    assert!(status.is_success());
+    let uri = format!("/api/v1/checkpoints/{id}/restore");
+    let ask = |held: &[&str]| {
+        let security = SecurityConfig::secure()
+            .with_api_key("key")
+            .with_capabilities(held.iter().copied().collect());
+        let app = create_secure_router(api.state.clone(), security).0;
+        let body = json!({ "stop_processes": true });
+        let uri = uri.clone();
+        async move { send(app, Method::POST, &uri, Some("key"), Some(body)).await }
+    };
+
+    let (status, answer) = ask(&["checkpoint.restore"]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"], "missing-capability");
+    assert_eq!(api.state.processes.running_count(), 1);
+
+    let (status, answer) = ask(&["checkpoint.restore", "exec"]).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(api.state.processes.running_count(), 0);
+}
+
 /// The removal runs to its end whether or not anyone waits for the answer, so
 /// its line in the trail may not depend on the caller still being there.
 #[tokio::test]
@@ -510,14 +546,14 @@ impl Api {
         self.dir.path().join("work").join(name)
     }
 
-    async fn dry_run(&self, id: &str, body: Value) -> (StatusCode, Value) {
+    async fn ask(&self, id: &str, body: Value) -> (StatusCode, Value) {
         let uri = format!("/api/v1/checkpoints/{id}/restore");
         self.call(Method::POST, &uri, Some(body)).await
     }
 
     /// The result of a dry run that was accepted.
-    async fn would_change(&self, id: &str, body: Value) -> Value {
-        let (status, accepted) = self.dry_run(id, body).await;
+    async fn restored(&self, id: &str, body: Value) -> Value {
+        let (status, accepted) = self.ask(id, body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
         assert_eq!(accepted["state"], "restoring", "{accepted}");
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -528,7 +564,7 @@ impl Api {
                 assert_eq!(summary["state"], "ready", "{summary}");
                 return summary["restore"].clone();
             }
-            assert!(Instant::now() < deadline, "the dry run never finished");
+            assert!(Instant::now() < deadline, "the restore never finished");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -559,7 +595,7 @@ fn everything(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::t
 }
 
 #[tokio::test]
-async fn a_dry_run_says_what_a_restore_would_change_and_changes_nothing() {
+async fn a_dry_run_says_what_a_restore_restored_and_changes_nothing() {
     let api = Api::new();
     std::fs::create_dir(api.file("gone")).expect("mkdir");
     std::fs::write(api.file("gone/inside"), b"inside").expect("write");
@@ -572,9 +608,9 @@ async fn a_dry_run_says_what_a_restore_would_change_and_changes_nothing() {
         everything(&api.dir.path().join("store")),
     );
 
-    let all = api.would_change(&id, json!({ "dry_run": true })).await;
+    let all = api.restored(&id, json!({ "dry_run": true })).await;
     let some = api
-        .would_change(&id, json!({ "dry_run": true, "paths": ["gone/inside"] }))
+        .restored(&id, json!({ "dry_run": true, "paths": ["gone/inside"] }))
         .await;
 
     assert_eq!(
@@ -605,10 +641,13 @@ async fn a_dry_run_says_what_a_restore_would_change_and_changes_nothing() {
 
 /// Only its name would still say the file can be brought back.
 #[tokio::test]
-async fn content_missing_from_the_store_is_reported() {
+async fn content_missing_from_the_store_is_reported_and_nothing_is_changed() {
     let api = Api::new();
+    std::fs::write(api.file("another"), b"whole").expect("write");
     let id = api.created().await["id"].as_str().expect("id").to_string();
     std::fs::write(api.file("file"), b"edited").expect("write");
+    std::fs::write(api.file("another"), b"edited").expect("write");
+    std::fs::write(api.file("new"), b"new").expect("write");
     let hash: String = Sha256::digest(CONTENT)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -626,19 +665,40 @@ async fn content_missing_from_the_store_is_reported() {
         max_file_bytes: None,
     })
     .expect("open");
+    let audit = AuditSink::file(dir.path().join("audit.jsonl")).expect("audit");
     let api = Api {
         dir,
-        state: AppState::new().with_checkpoints(reopened),
+        state: AppState::new()
+            .with_audit(Arc::new(audit))
+            .with_checkpoints(reopened),
     };
 
-    let result = api.would_change(&id, json!({ "dry_run": true })).await;
+    let result = api.restored(&id, json!({ "dry_run": true })).await;
 
     assert_eq!(result["outcome"], "failed", "{result}");
     assert_eq!(
         result["failed"],
         json!([{ "path": "file", "reason": "damaged" }])
     );
-    assert_eq!(result["written"], 0);
+    assert_eq!(result["written"], 1, "the other one");
+
+    let before = tree(&api);
+    let result = api.restored(&id, json!({})).await;
+
+    assert_eq!(result["outcome"], "failed", "{result}");
+    assert_eq!(
+        result["failed"],
+        json!([{ "path": "file", "reason": "damaged" }])
+    );
+    assert_eq!(
+        (&result["written"], &result["removed"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(tree(&api), before);
+    let lines = api.trail(5).await;
+    let last = lines.last().expect("a line");
+    assert_eq!(last["kind"], "checkpoint.restore", "{last}");
+    assert_eq!(last["reason"], "damaged", "{last}");
 }
 
 #[tokio::test]
@@ -663,30 +723,27 @@ async fn a_restore_that_cannot_be_worked_out_is_refused_and_recorded() {
     }
     let count = refused.len();
     for (body, code) in refused {
-        let (status, answer) = api.dry_run(&id, body.clone()).await;
+        let (status, answer) = api.ask(&id, body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
         assert_eq!(answer["error"], code, "{body}: {answer}");
     }
     let (status, _) = api
-        .dry_run(&id, json!({ "dry_run": true, "stop_procesess": true }))
+        .ask(&id, json!({ "dry_run": true, "stop_procesess": true }))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (status, answer) = api.dry_run(&id, json!({})).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{answer}");
-    assert_eq!(answer["error"], "restore-not-available");
     let (status, answer) = api
-        .dry_run("cp-0123456789abcdef", json!({ "dry_run": true }))
+        .ask("cp-0123456789abcdef", json!({ "dry_run": true }))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
 
     // Nothing above left the job slot taken.
     let job = api.checkpoints().begin(None).expect("begin");
-    let (status, answer) = api.dry_run(&id, json!({ "dry_run": true })).await;
+    let (status, answer) = api.ask(&id, json!({ "dry_run": true })).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(answer["error"], "checkpoint-busy", "{answer}");
     let failed = job.id().to_string();
     drop(job);
-    let (status, answer) = api.dry_run(&failed, json!({ "dry_run": true })).await;
+    let (status, answer) = api.ask(&failed, json!({ "dry_run": true })).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(answer["error"], "checkpoint-not-ready", "{answer}");
 
@@ -726,4 +783,315 @@ async fn restoring_needs_a_capability_of_its_own() {
     assert!(preset("operator")
         .expect("preset")
         .satisfies("checkpoint.restore"));
+}
+
+/// The folder as content: what is there and what it holds.
+fn tree(api: &Api) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let seen = everything(&api.file(""));
+    seen.into_iter()
+        .map(|(path, content, _)| (path, content))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_restore_brings_the_folder_back_and_can_itself_be_undone() {
+    let api = Api::new();
+    std::fs::create_dir_all(api.file("gone/deep")).expect("mkdir");
+    std::fs::write(api.file("gone/deep/x"), b"x").expect("write");
+    std::fs::create_dir(api.file("turned")).expect("mkdir");
+    std::fs::write(api.file("turned/inside"), b"in").expect("write");
+    let saved = tree(&api);
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+
+    std::fs::write(api.file("file"), b"edited").expect("write");
+    std::fs::remove_dir_all(api.file("gone")).expect("remove");
+    std::fs::remove_dir_all(api.file("turned")).expect("remove");
+    std::fs::write(api.file("turned"), b"a file now").expect("write");
+    std::fs::create_dir_all(api.file("new/deep")).expect("mkdir");
+    std::fs::write(api.file("new/deep/y"), b"y").expect("write");
+    let edited = tree(&api);
+
+    let result = api.restored(&id, json!({})).await;
+    let auto = result["auto_checkpoint_id"].as_str().expect("an id");
+    assert_eq!(
+        result,
+        json!({ "outcome": "completed", "dry_run": false, "auto_checkpoint_id": auto,
+                "written": 6, "removed": 4, "kept": [], "failed": [] })
+    );
+    assert_eq!(tree(&api), saved);
+
+    let undone = api.restored(auto, json!({})).await;
+    assert_eq!(undone["outcome"], "completed", "{undone}");
+    assert_eq!(tree(&api), edited);
+    assert!(is_idle(&api.state));
+
+    let lines = api.trail(7).await;
+    let kinds: Vec<_> = lines.iter().map(|l| l["kind"].as_str().unwrap()).collect();
+    let one = [
+        "checkpoint.restore.started",
+        "checkpoint.create",
+        "checkpoint.restore",
+    ];
+    assert_eq!(kinds[1..4], one);
+    assert_eq!(kinds[4..7], one);
+    assert_eq!(lines[2]["checkpoint_id"], json!(auto));
+    assert_eq!(lines[3]["checkpoint_id"], json!(id));
+    assert_eq!(
+        (&lines[3]["written"], &lines[3]["removed"]),
+        (&json!(6), &json!(4))
+    );
+}
+
+/// Nothing holds a copy of it: not the checkpoint, which is older, nor the one
+/// taken before restoring, which could not.
+#[tokio::test]
+async fn what_could_not_be_saved_survives_a_restore() {
+    let mut api = Api::bare();
+    std::fs::create_dir(api.file("")).expect("mkdir");
+    std::fs::write(api.file("small"), b"old").expect("write");
+    let checkpoints = Checkpoints::open(Settings {
+        root: api.file(""),
+        store: api.dir.path().join("store"),
+        keep: 1,
+        max_bytes: 1024,
+        max_file_bytes: Some(10),
+    })
+    .expect("open");
+    api.state = api.state.with_checkpoints(checkpoints);
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    std::fs::write(api.file("small"), b"new").expect("write");
+    std::fs::create_dir(api.file("out")).expect("mkdir");
+    std::fs::write(api.file("out/big"), [7; 100]).expect("write");
+
+    let result = api.restored(&id, json!({})).await;
+
+    assert_eq!(result["outcome"], "completed", "{result}");
+    assert_eq!(
+        result["kept"],
+        json!([{ "path": "out", "reason": "holds_kept" },
+               { "path": "out/big", "reason": "cannot_be_saved" }])
+    );
+    assert_eq!(std::fs::read(api.file("small")).expect("read"), b"old");
+    assert_eq!(std::fs::read(api.file("out/big")).expect("read"), [7; 100]);
+}
+
+/// The limits would have removed it to make place for the one taken first.
+#[tokio::test]
+async fn the_checkpoint_being_restored_outlives_the_limits() {
+    let mut api = Api::bare();
+    std::fs::create_dir(api.file("")).expect("mkdir");
+    let checkpoints = Checkpoints::open(Settings {
+        root: api.file(""),
+        store: api.dir.path().join("store"),
+        keep: 2,
+        max_bytes: 1024,
+        max_file_bytes: None,
+    })
+    .expect("open");
+    api.state = api.state.with_checkpoints(checkpoints);
+    std::fs::write(api.file("file"), b"first").expect("write");
+    let first = api.created().await["id"].as_str().expect("id").to_string();
+    std::fs::write(api.file("file"), b"second").expect("write");
+    api.created().await;
+    std::fs::write(api.file("file"), b"third").expect("write");
+
+    let result = api.restored(&first, json!({})).await;
+
+    assert_eq!(result["outcome"], "completed", "{result}");
+    assert_eq!(std::fs::read(api.file("file")).expect("read"), b"first");
+}
+
+/// What cannot be saved first is not changed.
+#[tokio::test]
+async fn a_folder_that_does_not_fit_the_store_is_not_restored() {
+    let api = Api::with_limit(100);
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    std::fs::write(api.file("file"), [1; 90]).expect("write");
+    let before = tree(&api);
+
+    let result = api.restored(&id, json!({})).await;
+
+    assert_eq!(result["outcome"], "failed", "{result}");
+    let why = result["message"].as_str().expect("a message");
+    assert!(why.ends_with("nothing was changed"), "{why}");
+    assert_eq!(tree(&api), before);
+    let lines = api.trail(4).await;
+    assert_eq!(
+        lines[2]["kind"], "checkpoint.create.refused",
+        "{}",
+        lines[2]
+    );
+    assert_eq!(lines[3]["reason"], "not-started", "{}", lines[3]);
+}
+
+#[tokio::test]
+async fn a_restore_waits_for_nothing_else_to_be_under_way() {
+    let api = Api::new();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    std::fs::write(api.file("file"), b"edited").expect("write");
+
+    // What an open WebSocket holds.
+    let open = api.state.activity.guard();
+    let (status, answer) = api.ask(&id, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"], "not-quiescent");
+    assert_eq!(
+        answer["busy"],
+        json!({ "requests": 1, "session_commands": 0, "uploads": 0, "processes": 0 })
+    );
+    drop(open);
+
+    let start =
+        json!({ "command": if cfg!(windows) { "ping -n 60 127.0.0.1" } else { "sleep 60" } });
+    let (status, process) = api
+        .call(Method::POST, "/api/v1/processes", Some(start))
+        .await;
+    assert!(status.is_success(), "{process}");
+    let (status, answer) = api.ask(&id, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["busy"]["processes"], 1);
+
+    // Refused for something else, it must not have ended the process.
+    let open = api.state.activity.guard();
+    let (status, _) = api.ask(&id, json!({ "stop_processes": true })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(api.state.processes.running_count(), 1);
+    drop(open);
+    assert_eq!(std::fs::read(api.file("file")).expect("read"), b"edited");
+
+    let result = api.restored(&id, json!({ "stop_processes": true })).await;
+    assert_eq!(result["outcome"], "completed", "{result}");
+    assert_eq!(std::fs::read(api.file("file")).expect("read"), CONTENT);
+    assert_eq!(api.state.processes.running_count(), 0);
+    assert_eq!(api.state.processes.list().len(), 1, "its handle stays");
+}
+
+#[tokio::test]
+async fn while_the_folder_changes_only_how_it_goes_is_answered() {
+    let api = Api::new();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    let frozen = api.state.activity.freeze(0).expect("nothing under way");
+    assert!(!latch_if_idle(&api.state));
+
+    let one = format!("/api/v1/checkpoints/{id}");
+    for uri in ["/health", "/api/v1", "/api/v1/checkpoints", &one] {
+        let (status, _) = api.call(Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+    }
+    let restore = format!("{one}/restore");
+    for (method, uri) in [
+        (Method::POST, "/api/v1/execute"),
+        (Method::GET, "/api/v1/fs/list"),
+        (Method::GET, "/api/v1/sessions"),
+        (Method::POST, "/api/v1/checkpoints"),
+        (Method::DELETE, one.as_str()),
+        (Method::POST, restore.as_str()),
+        (Method::GET, "/x/service/"),
+    ] {
+        let (status, answer) = api.call(method, uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(answer["error"], "restoring", "{uri}");
+    }
+
+    drop(frozen);
+    let (status, _) = api.call(Method::GET, "/api/v1/sessions", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(latch_if_idle(&api.state));
+}
+
+/// The state a process killed while it was changing the folder leaves.
+#[tokio::test]
+async fn a_restore_cut_short_is_reported_after_a_restart_and_can_be_undone() {
+    let api = Api::new();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    std::fs::write(api.file("file"), b"edited").expect("write");
+    let auto = api.restored(&id, json!({})).await["auto_checkpoint_id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let Api { dir, state } = api;
+    drop(state);
+    let records = dir.path().join("store/checkpoints");
+    let begun = json!({ "outcome": "interrupted", "dry_run": false, "auto_checkpoint_id": auto,
+                        "written": 0, "removed": 0, "kept": [], "failed": [] });
+    std::fs::write(records.join(format!("{id}.restoring")), begun.to_string()).expect("write");
+    let sub = dir.path().join("work/sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+    let part = sub.join(format!(".shell-tunnel-restore-{auto}.part"));
+    std::fs::write(&part, b"half").expect("write");
+    let other = sub.join(".shell-tunnel-restore-mine.part");
+    std::fs::write(&other, b"not ours").expect("write");
+
+    let reopen = || {
+        Checkpoints::open(Settings {
+            root: dir.path().join("work"),
+            store: dir.path().join("store"),
+            keep: 5,
+            max_bytes: 1024 * 1024,
+            max_file_bytes: None,
+        })
+        .expect("open")
+    };
+    drop(reopen());
+    // Still said after a second start.
+    let state = AppState::new().with_checkpoints(reopen());
+    let api = Api { dir, state };
+
+    let (_, summary) = api
+        .call(Method::GET, &format!("/api/v1/checkpoints/{id}"), None)
+        .await;
+    assert_eq!(summary["state"], "ready", "{summary}");
+    assert_eq!(summary["restore"], begun);
+    assert!(!part.exists(), "what it was writing is gone");
+    assert!(other.exists(), "and nothing else is");
+    assert!(!records_left(&api), "no marker is left");
+    let undone = api.restored(&auto, json!({})).await;
+    assert_eq!(undone["outcome"], "completed", "{undone}");
+    assert_eq!(std::fs::read(api.file("file")).expect("read"), b"edited");
+}
+
+fn records_left(api: &Api) -> bool {
+    std::fs::read_dir(api.dir.path().join("store/checkpoints"))
+        .expect("read_dir")
+        .any(|e| {
+            e.expect("entry")
+                .path()
+                .extension()
+                .is_some_and(|e| e == "restoring")
+        })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn permissions_come_back_with_what_they_close() {
+    use std::os::unix::fs::PermissionsExt;
+    let set = |path: std::path::PathBuf, mode| {
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).expect("chmod");
+    };
+    let mode = |path: std::path::PathBuf| {
+        std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
+    };
+    let api = Api::new();
+    std::fs::create_dir(api.file("closed")).expect("mkdir");
+    std::fs::write(api.file("closed/secret"), b"s").expect("write");
+    std::os::unix::fs::symlink("../file", api.file("closed/link")).expect("symlink");
+    set(api.file("closed/secret"), 0o600);
+    set(api.file("closed"), 0o555);
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    set(api.file("closed"), 0o755);
+    std::fs::remove_dir_all(api.file("closed")).expect("remove");
+    std::fs::create_dir(api.file("new")).expect("mkdir");
+    std::fs::write(api.file("new/x"), b"x").expect("write");
+    set(api.file("new"), 0o555);
+
+    let result = api.restored(&id, json!({})).await;
+
+    assert_eq!(result["outcome"], "completed", "{result}");
+    assert_eq!(mode(api.file("closed")), 0o555);
+    assert_eq!(mode(api.file("closed/secret")), 0o600);
+    let link = std::fs::read_link(api.file("closed/link")).expect("link");
+    assert_eq!(link.to_str(), Some("../file"));
+    assert!(!api.file("new").exists());
+    // So that the temporary directory can be removed.
+    set(api.file("closed"), 0o755);
 }

@@ -50,7 +50,7 @@
     },
     {
       "name": "Checkpoints",
-      "description": "Saving one folder's tree on request, and what going back to a checkpoint would change (since 0.37.0). No restore yet."
+      "description": "Saving one folder's tree on request and bringing the folder back to it (since 0.37.0)."
     }
   ],
   "paths": {
@@ -2771,7 +2771,7 @@
         ],
         "summary": "Save the configured folder",
         "operationId": "checkpointCreate",
-        "description": "Starts saving the folder given with --checkpoint-root and answers at once; poll the checkpoint until its state leaves `creating`. This version cannot bring the folder back to it.\n\nRequired capability: `checkpoint`. Since 0.37.0.",
+        "description": "Starts saving the folder given with --checkpoint-root and answers at once; poll the checkpoint until its state leaves `creating`.\n\nRequired capability: `checkpoint`. Since 0.37.0.",
         "requestBody": {
           "required": false,
           "content": {
@@ -2817,7 +2817,7 @@
             "$ref": "#/components/responses/ForbiddenError"
           },
           "409": {
-            "description": "`checkpoint-busy`: another checkpoint is being saved or removed.",
+            "description": "`checkpoint-busy`: another checkpoint is being saved or removed, or a dry run is comparing one.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2970,7 +2970,7 @@
             }
           },
           "409": {
-            "description": "`checkpoint-busy`: another checkpoint is being saved or removed.",
+            "description": "`checkpoint-busy`: another checkpoint is being saved or removed, or a dry run is comparing one.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3020,23 +3020,21 @@
         "tags": [
           "Checkpoints"
         ],
-        "summary": "Work out what a restore would change",
+        "summary": "Bring the folder back to a checkpoint",
         "operationId": "checkpointRestore",
-        "description": "Compares the folder as it is now with the checkpoint and answers at once; poll the checkpoint until its state leaves `restoring`, then read `restore`. Nothing is changed. This version answers only with `dry_run`.\n\nRequired capability: `checkpoint.restore`. Since 0.37.0.",
+        "description": "Makes the folder what the checkpoint has, removing what it does not have, after saving the folder as a checkpoint of its own; with `dry_run`, only says what would change. Answers at once; poll the checkpoint until its state leaves `restoring`, then read `restore`. While the folder changes, every request but `/health`, `GET /api/v1` and reading checkpoints answers `503` with the code `restoring`.\n\nRequired capability: `checkpoint.restore`. Since 0.37.0.",
         "requestBody": {
-          "required": true,
+          "required": false,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": [
-                  "dry_run"
-                ],
                 "properties": {
                   "dry_run": {
                     "type": "boolean",
-                    "description": "Must be `true` in this version."
+                    "default": false,
+                    "description": "Say what would change, and change nothing."
                   },
                   "paths": {
                     "type": "array",
@@ -3045,6 +3043,11 @@
                       "type": "string"
                     },
                     "description": "Only these entries and what is under them. Relative to the folder, with `/` separators."
+                  },
+                  "stop_processes": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "End the running background processes instead of refusing. They are ended only when nothing else is in the way. Needs the `exec` capability as well; without it the answer is `403` with the code `missing-capability`."
                   }
                 }
               }
@@ -3089,11 +3092,48 @@
             }
           },
           "409": {
-            "description": "`checkpoint-busy`: another job is running. `checkpoint-not-ready`: the checkpoint failed. `checkpoint-of-another-folder`: it was taken with another --checkpoint-root.",
+            "description": "`checkpoint-busy`: another job is running. `checkpoint-not-ready`: the checkpoint failed. `checkpoint-of-another-folder`: it was taken with another --checkpoint-root. `not-quiescent`: this server is doing something else that could write to the folder.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "type": "object",
+                  "required": [
+                    "error",
+                    "message"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "busy": {
+                      "type": "object",
+                      "description": "With `not-quiescent`: what was under way, by kind.",
+                      "required": [
+                        "requests",
+                        "session_commands",
+                        "uploads",
+                        "processes"
+                      ],
+                      "properties": {
+                        "requests": {
+                          "type": "integer",
+                          "description": "Requests being answered besides this one, open WebSockets among them."
+                        },
+                        "session_commands": {
+                          "type": "integer"
+                        },
+                        "uploads": {
+                          "type": "integer"
+                        },
+                        "processes": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -3119,7 +3159,7 @@
             }
           },
           "501": {
-            "description": "`checkpoints-not-enabled`: the server was started without --checkpoint-root. `restore-not-available`: `dry_run` was not true.",
+            "description": "`checkpoints-not-enabled`: the server was started without --checkpoint-root.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4410,7 +4450,7 @@
               "failed",
               "restoring"
             ],
-            "description": "`restoring`: ready, and a restore to it is being worked out."
+            "description": "`restoring`: ready, and a restore to it, or a dry run of one, is under way."
           },
           "kind": {
             "type": "string",
@@ -4418,7 +4458,7 @@
               "explicit",
               "auto"
             ],
-            "description": "`explicit`: a caller asked for it. This release takes no other kind."
+            "description": "`explicit`: a caller asked for it. `auto`: a restore took it of the folder before changing it."
           },
           "label": {
             "type": "string"
@@ -4489,7 +4529,7 @@
           },
           "restore": {
             "type": "object",
-            "description": "The last restore to it, once that has ended. A dry run is forgotten when the server stops.",
+            "description": "The last restore to it, or dry run of one, once that has ended. A dry run's is forgotten when the server stops.",
             "required": [
               "outcome",
               "dry_run",
@@ -4503,19 +4543,25 @@
                 "type": "string",
                 "enum": [
                   "completed",
-                  "failed"
-                ]
+                  "failed",
+                  "interrupted"
+                ],
+                "description": "`failed`: something is not as the checkpoint has it; see `failed` and `message`. `interrupted`: it was cut short, so the folder may be partly changed and the counts say nothing."
               },
               "dry_run": {
                 "type": "boolean"
               },
+              "auto_checkpoint_id": {
+                "type": "string",
+                "description": "The checkpoint taken of the folder first; restoring it undoes this. Absent for a dry run."
+              },
               "written": {
                 "type": "integer",
-                "description": "Files, directories and links that would be put in place."
+                "description": "Files, directories and links put in place."
               },
               "removed": {
                 "type": "integer",
-                "description": "Files, directories and links that would be taken away. One that changes kind is in both."
+                "description": "Files, directories and links taken away. One that changes kind is in both."
               },
               "kept": {
                 "type": "array",
@@ -4536,7 +4582,8 @@
                         "cannot_be_saved",
                         "not_in_checkpoint",
                         "holds_kept",
-                        "parent_not_a_directory"
+                        "parent_not_a_directory",
+                        "link_privilege"
                       ]
                     }
                   }
@@ -4559,7 +4606,12 @@
                     "reason": {
                       "type": "string",
                       "enum": [
-                        "damaged"
+                        "damaged",
+                        "changed",
+                        "in_use",
+                        "denied",
+                        "not_empty",
+                        "io"
                       ]
                     }
                   }
@@ -4568,7 +4620,7 @@
               },
               "message": {
                 "type": "string",
-                "description": "Why nothing could be compared."
+                "description": "Why nothing was changed or compared, or that it was cut short."
               }
             }
           }

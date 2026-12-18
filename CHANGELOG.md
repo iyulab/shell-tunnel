@@ -7,7 +7,7 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 
 ### Added
 
-- **Checkpoints of one folder — saving only; there is no restore yet.** `--checkpoint-root`,
+- **Checkpoints of one folder.** `--checkpoint-root`,
   `--checkpoint-store`, `--checkpoint-keep` and `--checkpoint-max-bytes` (optionally
   `--checkpoint-max-file-bytes`) turn on `/api/v1/checkpoints`: save the folder as it is, list,
   read and delete what was saved. What could not be saved is listed on the checkpoint. A new
@@ -16,11 +16,13 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   `checkpoints`: whether they are on for any token, and the folder, store and limits for a
   token holding `checkpoint`. `docs/USAGE.md` §3.5.
 
-- **What going back to a checkpoint would change.** `POST /api/v1/checkpoints/{id}/restore`
-  with `"dry_run": true` compares the folder with the checkpoint, optionally within `paths`,
-  and reports how many entries it would write and remove, and what it would leave alone and why.
-  It changes nothing; without `dry_run` it answers `501`. A capability of its own,
-  `checkpoint.restore`, also in the `operator` preset.
+- **Going back to a checkpoint.** `POST /api/v1/checkpoints/{id}/restore` makes the folder what
+  the checkpoint has, or the part of it named in `paths`, removing what the checkpoint does not
+  have. The folder is saved first, so a restore can itself be undone; what could not be saved is
+  neither replaced nor removed, and is listed. `"dry_run": true` says what would change and
+  changes nothing. It starts only when the server is doing nothing else (`409 not-quiescent`;
+  `"stop_processes": true` ends background processes), and meanwhile other requests answer
+  `503 restoring`. A capability of its own, `checkpoint.restore`, also in the `operator` preset.
 
 ### Changed
 

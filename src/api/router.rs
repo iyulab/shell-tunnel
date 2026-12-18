@@ -308,6 +308,11 @@ async fn client_address_middleware(
     if let Some(addr) = reported.or(peer) {
         request.extensions_mut().insert(ClientAddr(addr));
     }
+    if over_own_relay_hop {
+        request
+            .extensions_mut()
+            .insert(crate::security::ThroughRelay);
+    }
     next.run(request).await
 }
 

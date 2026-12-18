@@ -240,7 +240,7 @@ confined by `--fs-root`), background processes read by offset after they start, 
 that a token can be granted instead of a shell, responses streamed through the relay, a device
 following its relay's version, running as a Windows service, and HTTP services on the device's
 loopback exposed behind the same keys and audit trail (`--expose`), and checkpoints of one folder
-(saving only — restoring is not there yet). On the roadmap: native MCP tools.
+that it can be brought back to. On the roadmap: native MCP tools.
 
 ## License
 

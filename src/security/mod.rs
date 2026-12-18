@@ -71,6 +71,12 @@ pub use validation::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientAddr(pub String);
 
+/// Put on a request, by the same layer, when it came through this process's own
+/// relay client. That client counts the request as work of its own beside this
+/// server's count, for as long as it takes to hand the answer over.
+#[derive(Debug, Clone, Copy)]
+pub struct ThroughRelay;
+
 /// Compare secrets without leaking their contents through timing.
 ///
 /// The token is short and comparisons are rare, but an early-exit `==` on a

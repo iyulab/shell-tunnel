@@ -676,6 +676,34 @@ impl ProcessTable {
         self.inner.changed.notify_waiters();
     }
 
+    /// End every process that runs and wait, at most for `patience`, until none
+    /// does. The handles stay, with what was written and how each ended.
+    ///
+    /// Blocking.
+    pub fn stop_all(&self, identity: Option<Identity>, route: &str, patience: Duration) {
+        let mut ended = Vec::new();
+        for (id, proc) in &self.lock().procs {
+            if proc.running() {
+                proc.group.kill();
+                ended.push(*id);
+            }
+        }
+        self.inner.wake.notify_all();
+        for id in ended {
+            self.record(
+                AuditEvent::new("process.signal")
+                    .with_identity(identity.clone())
+                    .with_route(route)
+                    .with_process(id)
+                    .with_reason("kill"),
+            );
+        }
+        let deadline = Instant::now() + patience;
+        while self.running_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// A guard that runs [`Self::shutdown`] when dropped — held by the server
     /// for as long as it serves, so every way out of serving ends what the
     /// handles started, a stop request that drops the serving future included.

@@ -27,8 +27,18 @@ const READ_CHUNK: usize = 64 * 1024;
 const ATTEMPTS: usize = 2;
 
 /// Run the job and record how it ended.
-pub(super) fn run(inner: &Inner, summary: &Summary, progress: &Progress) -> Summary {
-    let mut job = Saving::new(inner, progress);
+///
+/// `spared` is a checkpoint that is not removed to make room for this one.
+pub(super) fn run(
+    inner: &Inner,
+    summary: &Summary,
+    progress: &Progress,
+    spared: Option<&str>,
+) -> Summary {
+    let mut job = Saving {
+        spared,
+        ..Saving::new(inner, progress)
+    };
     match job.save(summary) {
         Ok(done) => done,
         Err(failure) => {
@@ -80,7 +90,7 @@ pub(super) fn fail(inner: &Inner, summary: &Summary, failure: Failure) -> Summar
         locked.shelf.records.clone()
     };
     // Older failures make way; a failure never costs a good checkpoint.
-    let older = removal_order(&records, Some(&failed.id))
+    let older = removal_order(&records, &[&failed.id])
         .into_iter()
         .filter(|(_, state)| *state == State::Failed)
         .take(over_count(&records, inner.limits.keep));
@@ -142,6 +152,8 @@ struct Saving<'a> {
     added: Vec<String>,
     /// Whether content goes into the store, or is only read and hashed.
     storing: bool,
+    /// A checkpoint that stays whatever the limits say: the one being restored.
+    spared: Option<&'a str>,
 }
 
 /// What going through the folder once found.
@@ -162,6 +174,7 @@ impl<'a> Saving<'a> {
             progress,
             added: Vec::new(),
             storing: true,
+            spared: None,
         }
     }
 
@@ -486,7 +499,8 @@ impl<'a> Saving<'a> {
         let mut used = shelf.used();
         let mut chosen = Vec::new();
         let mut freed = Vec::new();
-        for id in removal_order(&shelf.records, None)
+        let spared: Vec<&str> = self.spared.into_iter().collect();
+        for id in removal_order(&shelf.records, &spared)
             .into_iter()
             .filter(|(_, state)| *state == State::Ready)
             .map(|(id, _)| id)
@@ -528,7 +542,8 @@ impl<'a> Saving<'a> {
         if over == 0 {
             return;
         }
-        for (id, _) in removal_order(&records, Some(newest)).into_iter().take(over) {
+        let spared: Vec<&str> = self.spared.into_iter().chain([newest]).collect();
+        for (id, _) in removal_order(&records, &spared).into_iter().take(over) {
             forget(self.inner, &id);
         }
         if let Err(e) = self.inner.sweep() {
@@ -551,9 +566,9 @@ impl<'a> Saving<'a> {
 
 /// The checkpoints that may be removed, first to go first: failed ones, then
 /// automatic ones, then the rest, each oldest first. The most recent explicit
-/// checkpoint that is ready is not among them, nor is `protected`, nor a record
-/// that cannot be read.
-fn removal_order(records: &[Held], protected: Option<&str>) -> Vec<(String, State)> {
+/// checkpoint that is ready is not among them, nor is any of `spared`, nor a
+/// record that cannot be read.
+fn removal_order(records: &[Held], spared: &[&str]) -> Vec<(String, State)> {
     let latest_explicit = records
         .iter()
         .map(|held| &held.summary)
@@ -564,7 +579,7 @@ fn removal_order(records: &[Held], protected: Option<&str>) -> Vec<(String, Stat
         .iter()
         .filter(|held| held.readable)
         .map(|held| &held.summary)
-        .filter(|s| Some(s.id.as_str()) != latest_explicit && Some(s.id.as_str()) != protected)
+        .filter(|s| Some(s.id.as_str()) != latest_explicit && !spared.contains(&s.id.as_str()))
         .collect();
     candidates.sort_by_key(|s| {
         let rank = match (s.state, s.kind) {
@@ -754,7 +769,7 @@ mod tests {
         ];
         records[5].readable = false;
 
-        let order: Vec<String> = removal_order(&records, Some("newer-auto"))
+        let order: Vec<String> = removal_order(&records, &["newer-auto"])
             .into_iter()
             .map(|(id, _)| id)
             .collect();

@@ -736,8 +736,10 @@ OPTIONS:
                             relay's 120s request deadline
         --checkpoint-root <DIR>
                             Save this folder on request, under
-                            /api/v1/checkpoints. Needs the next three flags,
-                            and a token granted `checkpoint`. With --fs-root
+                            /api/v1/checkpoints, and bring it back to what was
+                            saved. Needs the next three flags, and a token
+                            granted `checkpoint`, or `checkpoint.restore` to
+                            bring it back, which removes files. With --fs-root
                             the folder must lie inside it
         --checkpoint-store <DIR>
                             Where checkpoints are kept: an empty or new

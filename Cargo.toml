@@ -173,6 +173,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_Security_Authorization",
     "Win32_System_Threading",
+    # Bringing back a junction when a checkpoint is restored, and keeping a
+    # directory from being turned into one meanwhile (`src/checkpoint/place.rs`).
+    "Win32_System_IO",
 ] }
 
 

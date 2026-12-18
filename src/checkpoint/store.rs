@@ -6,6 +6,7 @@
 //! objects/<2 hex>/<64 hex>      file content, named by its SHA-256
 //! checkpoints/<id>.json         one checkpoint's record
 //! checkpoints/<id>.creating     a job that has not finished
+//! checkpoints/<id>.restoring    a restore that has not finished
 //! tmp/                          files being written
 //! ```
 //!
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::{private, Failure, FailureReason, Kind, OpenError, State, Summary};
+use super::{private, Failure, FailureReason, Kind, OpenError, Restore, State, Summary};
 
 /// The version of the record and store layout this code writes and reads.
 pub(super) const FORMAT: u32 = 1;
@@ -32,6 +33,7 @@ const RECORDS: &str = "checkpoints";
 const TMP: &str = "tmp";
 const RECORD: &str = "json";
 const UNFINISHED: &str = "creating";
+const RESTORING: &str = "restoring";
 
 /// What tells a file apart from its earlier self without reading it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,7 +345,43 @@ impl Store {
         ignore_missing(fs::remove_file(self.record_path(id, UNFINISHED)))
     }
 
-    fn write(&self, path: &Path, record: &Record) -> io::Result<()> {
+    /// Note that a restore to `id` is about to change the folder, as what is to
+    /// be said of it should it not finish.
+    pub(super) fn begin_restore(&self, id: &str, begun: &Restore) -> io::Result<()> {
+        self.write(&self.record_path(id, RESTORING), begun)
+    }
+
+    pub(super) fn end_restore(&self, id: &str) -> io::Result<()> {
+        ignore_missing(fs::remove_file(self.record_path(id, RESTORING)))
+    }
+
+    /// The restores a previous process began and did not finish.
+    pub(super) fn unfinished_restores(&self) -> io::Result<Vec<(String, Option<Restore>)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.dir.join(RECORDS))? {
+            let path = entry?.path();
+            let id = path.file_stem().and_then(|name| name.to_str());
+            if let (Some(id), true) = (id, path.extension().is_some_and(|e| e == RESTORING)) {
+                found.push((id.to_string(), read(&path).ok()));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether this account may make symbolic links. Windows reserves it.
+    pub(super) fn can_make_links(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let probe = self.dir.join(TMP).join("link");
+            let made = std::os::windows::fs::symlink_file("nowhere", &probe).is_ok();
+            let _ = fs::remove_file(&probe);
+            made
+        }
+        #[cfg(not(windows))]
+        true
+    }
+
+    fn write(&self, path: &Path, record: &impl Serialize) -> io::Result<()> {
         let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
         self.place(path, &bytes)
     }

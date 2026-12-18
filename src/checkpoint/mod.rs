@@ -6,6 +6,9 @@
 //! record listing what each path held. A record says `ready` only after every
 //! object it names is on disk.
 //!
+//! Going back to one saves the folder first, so that it can be undone, and
+//! changes nothing that was not saved.
+//!
 //! One job at a time. Whatever could not be saved is listed on the checkpoint
 //! rather than left out in silence.
 //!
@@ -17,6 +20,7 @@
 
 mod beneath;
 mod create;
+mod place;
 mod private;
 mod restore;
 mod store;
@@ -204,18 +208,28 @@ pub struct Summary {
 }
 
 /// How a restore ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
+    /// Everything but what is `kept` is as the checkpoint has it.
+    #[default]
     Completed,
+    /// Some of it is not; see `failed` and `message`.
     Failed,
+    /// It was cut short, and how far it got is not known: the counts and lists
+    /// are empty.
+    Interrupted,
 }
 
 /// What a restore did — or, for a dry run, would do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restore {
     pub outcome: Outcome,
     pub dry_run: bool,
+    /// The checkpoint taken of the folder first. Restoring that one undoes this
+    /// restore. A dry run takes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_checkpoint_id: Option<String>,
     /// Files, directories and links put in place.
     pub written: u64,
     /// Files, directories and links taken away. One that changes kind is
@@ -225,7 +239,7 @@ pub struct Restore {
     pub kept: Vec<Kept>,
     /// What should have changed and could not, sorted by path.
     pub failed: Vec<Failed>,
-    /// Why nothing could be done at all.
+    /// Why nothing was done, or that it was cut short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -244,6 +258,8 @@ pub enum KeptReason {
     /// What should be its directory is something else, which was not among the
     /// paths asked for.
     ParentNotADirectory,
+    /// Windows: a symbolic link, which this server's account may not make.
+    LinkPrivilege,
 }
 
 /// One path a restore leaves as it is.
@@ -260,6 +276,17 @@ pub struct Kept {
 pub enum FailedReason {
     /// The store no longer has its content whole.
     Damaged,
+    /// It is not what it was when the folder was saved first, so there is no
+    /// copy of what is there now.
+    Changed,
+    /// Another program has it open.
+    InUse,
+    /// The server's account may not change it.
+    Denied,
+    /// A directory that has something in it that was not removed.
+    NotEmpty,
+    /// Reading or writing failed in some other way.
+    Io,
 }
 
 /// One path a restore could not bring back.
@@ -328,6 +355,8 @@ struct Inner {
     /// The folder, canonical.
     root: PathBuf,
     limits: Limits,
+    /// Whether this account may make symbolic links.
+    can_link: bool,
     locked: Mutex<Locked>,
     /// The worker's queue; the thread starts with the first job.
     worker: Mutex<Option<Sender<Task>>>,
@@ -338,6 +367,38 @@ impl Inner {
         // A panic elsewhere leaves nothing half-updated that matters here: the
         // records on disk are what a restart reads, and each is written whole.
         self.locked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Note that a checkpoint is being taken, under an id of its own.
+    fn start(
+        &self,
+        shelf: &Shelf,
+        kind: Kind,
+        label: Option<String>,
+    ) -> Result<Summary, CheckpointError> {
+        let newest = shelf.records.iter().map(|h| h.summary.created_at).max();
+        let summary = Summary {
+            id: new_id().map_err(CheckpointError::Io)?,
+            state: State::Creating,
+            kind,
+            label,
+            created_at: now_ms().max(newest.map_or(0, |at| at + 1)),
+            files: 0,
+            bytes: 0,
+            skipped: Vec::new(),
+            failure: None,
+            restore: None,
+        };
+        self.store
+            .write_marker(&self.root, &summary)
+            .map_err(|e| CheckpointError::Io(e.to_string()))?;
+        Ok(summary)
+    }
+
+    /// The same, for the checkpoint a restore takes while it holds the slot.
+    fn start_auto(&self) -> Result<Summary, CheckpointError> {
+        let locked = self.lock();
+        self.start(&locked.shelf, Kind::Auto, None)
     }
 
     /// Remove one record. Its content stays until [`Self::sweep`].
@@ -404,7 +465,8 @@ impl Checkpoints {
             });
         }
         let store = Store::open(&settings.store)?;
-        let shelf = store.recover().map_err(store_error)?;
+        let mut shelf = store.recover().map_err(store_error)?;
+        finish_restores(&store, &root, &mut shelf).map_err(store_error)?;
         let limits = Limits {
             keep: settings.keep,
             max_bytes: settings.max_bytes,
@@ -415,6 +477,7 @@ impl Checkpoints {
         };
         Ok(Self {
             inner: Arc::new(Inner {
+                can_link: store.can_make_links(),
                 store,
                 root,
                 limits,
@@ -437,29 +500,7 @@ impl Checkpoints {
         if locked.slot.is_some() {
             return Err(CheckpointError::Busy);
         }
-        let id = new_id().map_err(CheckpointError::Io)?;
-        let newest = locked
-            .shelf
-            .records
-            .iter()
-            .map(|held| held.summary.created_at)
-            .max();
-        let summary = Summary {
-            id,
-            state: State::Creating,
-            kind: Kind::Explicit,
-            label,
-            created_at: now_ms().max(newest.map_or(0, |at| at + 1)),
-            files: 0,
-            bytes: 0,
-            skipped: Vec::new(),
-            failure: None,
-            restore: None,
-        };
-        self.inner
-            .store
-            .write_marker(&self.inner.root, &summary)
-            .map_err(|e| CheckpointError::Io(e.to_string()))?;
+        let summary = self.inner.start(&locked.shelf, Kind::Explicit, label)?;
         let progress = Arc::new(Progress::default());
         locked.slot = Some(Slot::Creating {
             summary: Box::new(summary.clone()),
@@ -497,11 +538,54 @@ impl Checkpoints {
         paths: Option<Vec<String>>,
         done: impl FnOnce(&Restore) + Send + 'static,
     ) -> Result<Summary, CheckpointError> {
+        let (running, record) = self.reserve_restore(id, paths.as_deref())?;
+        let accepted = self.get(id)?;
+        self.submit(Box::new(move || {
+            let result = restore::rehearse(&running.inner, &record, paths.as_deref());
+            done(&result);
+            running.finish(result);
+        }))?;
+        Ok(accepted)
+    }
+
+    /// Bring the folder back to a checkpoint on the worker thread, and answer
+    /// at once. The folder is saved first, as a checkpoint of its own.
+    ///
+    /// `close` is called once the restore is sure to start but for it, and what
+    /// it answers with is held while the folder changes: it keeps everything
+    /// else that this server runs out of the folder, or refuses. `done` is told
+    /// the result before the checkpoint's state is `ready` again.
+    pub fn restore<G: Send + 'static, E: From<CheckpointError>>(
+        &self,
+        id: &str,
+        paths: Option<Vec<String>>,
+        close: impl FnOnce() -> Result<G, E>,
+        done: impl FnOnce(&Restore) + Send + 'static,
+    ) -> Result<Summary, E> {
+        let (mut running, record) = self.reserve_restore(id, paths.as_deref())?;
+        let accepted = self.get(id)?;
+        let closed = close()?;
+        self.submit(Box::new(move || {
+            let result = restore::run(&mut running, record, paths.as_deref());
+            // Open again before the caller can see that it is over.
+            drop(closed);
+            done(&result);
+            running.finish(result);
+        }))?;
+        Ok(accepted)
+    }
+
+    /// Hold the job slot for a restore to `id` and read what it holds.
+    fn reserve_restore(
+        &self,
+        id: &str,
+        paths: Option<&[String]>,
+    ) -> Result<(Restoring, Record), CheckpointError> {
         check_id(id)?;
-        if paths.as_ref().is_some_and(Vec::is_empty) {
+        if paths.is_some_and(<[String]>::is_empty) {
             return Err(CheckpointError::BadPath(String::new()));
         }
-        for path in paths.iter().flatten() {
+        for path in paths.into_iter().flatten() {
             check_path(path)?;
         }
         let running = Restoring::reserve(&self.inner, id)?;
@@ -513,18 +597,12 @@ impl Checkpoints {
         if record.root != self.inner.root.display().to_string() {
             return Err(CheckpointError::OtherFolder);
         }
-        for path in paths.iter().flatten() {
+        for path in paths.into_iter().flatten() {
             if !is_recorded(&record, path) && !is_there(&self.inner.root, path) {
                 return Err(CheckpointError::NoSuchPath(path.clone()));
             }
         }
-        let accepted = self.get(id)?;
-        self.submit(Box::new(move || {
-            let result = restore::rehearse(&running.inner, &record, paths.as_deref());
-            done(&result);
-            running.finish(result);
-        }))?;
-        Ok(accepted)
+        Ok((running, record))
     }
 
     /// Hand a task to the one worker thread, starting it if need be.
@@ -632,6 +710,8 @@ impl Locked {
         let mut summary = held.summary.clone();
         if matches!(&self.slot, Some(Slot::Restoring(id)) if *id == summary.id) {
             summary.state = State::Restoring;
+            // Not this one's result.
+            summary.restore = None;
         }
         summary
     }
@@ -667,7 +747,7 @@ impl Job {
 
     /// Save the folder, on this thread, and say how it ended.
     pub fn run(mut self) -> Summary {
-        let summary = create::run(&self.inner, &self.summary, &self.progress);
+        let summary = create::run(&self.inner, &self.summary, &self.progress, None);
         self.finish();
         summary
     }
@@ -698,6 +778,9 @@ impl Drop for Job {
 struct Restoring {
     inner: Arc<Inner>,
     id: String,
+    /// What to say of it should it not finish, once it may have changed the
+    /// folder.
+    begun: Option<Restore>,
     finished: bool,
 }
 
@@ -718,6 +801,7 @@ impl Restoring {
         Ok(Self {
             inner: Arc::clone(inner),
             id: id.to_string(),
+            begun: None,
             finished: false,
         })
     }
@@ -725,6 +809,10 @@ impl Restoring {
     /// Put the result on the checkpoint in the step that frees the slot: a
     /// caller that sees it `ready` again sees this restore, not the last one.
     fn finish(mut self, result: Restore) {
+        self.conclude(Some(result));
+    }
+
+    fn conclude(&mut self, result: Option<Restore>) {
         let mut locked = self.inner.lock();
         if let Some(held) = locked
             .shelf
@@ -732,7 +820,9 @@ impl Restoring {
             .iter_mut()
             .find(|held| held.summary.id == self.id)
         {
-            held.summary.restore = Some(result);
+            if result.is_some() {
+                held.summary.restore = result;
+            }
         }
         locked.slot = None;
         drop(locked);
@@ -744,9 +834,34 @@ impl Drop for Restoring {
     fn drop(&mut self) {
         // After `finish` the slot may already be another job's.
         if !self.finished {
-            self.inner.lock().slot = None;
+            let begun = self.begun.take();
+            self.conclude(begun);
         }
     }
+}
+
+/// Say of every restore a previous process did not finish that it was cut short,
+/// and remove the file it was writing.
+fn finish_restores(store: &Store, root: &Path, shelf: &mut Shelf) -> std::io::Result<()> {
+    for (id, begun) in store.unfinished_restores()? {
+        let held = shelf.records.iter_mut().find(|h| h.summary.id == id);
+        if let (Some(held), Some(begun)) = (held.filter(|h| h.readable), begun) {
+            let mut record = store.read_record(&id)?;
+            if let (Some(mark), true) = (
+                &begun.auto_checkpoint_id,
+                record.root == root.display().to_string(),
+            ) {
+                if let Err(e) = restore::reclaim(root, mark) {
+                    tracing::warn!("the folder could not be searched for what a restore left: {e}");
+                }
+            }
+            record.summary.restore = Some(begun);
+            store.write_record(&record)?;
+            held.summary.restore = record.summary.restore;
+        }
+        store.end_restore(&id)?;
+    }
+    Ok(())
 }
 
 /// Only the form a checkpoint lists paths in, so that a path means one thing.
