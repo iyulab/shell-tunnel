@@ -29,6 +29,9 @@ pub const URL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for the URL.
 const POLL: Duration = Duration::from_millis(50);
 
+/// How long the last output of a provider that has exited is waited for.
+const LAST_WORDS: Duration = Duration::from_millis(500);
+
 /// A running tunnel process and the public URL it allocated.
 ///
 /// Dropping the handle terminates the tunnel client and its descendants, so a
@@ -126,8 +129,11 @@ pub fn start(
         }
 
         if let Ok(Some(status)) = child.try_wait() {
-            // Drain whatever the process managed to say before dying.
-            while let Ok(line) = rx.try_recv() {
+            // Whatever it managed to say before dying may still be on its way
+            // here: both scanners are done once the channel closes. Something
+            // it left running can keep the pipes open, so not for long.
+            let last = Instant::now() + LAST_WORDS;
+            while let Ok(line) = rx.recv_timeout(last.saturating_duration_since(Instant::now())) {
                 if let Some(url) = provider.extract_url(&line) {
                     return Ok(TunnelHandle {
                         child,

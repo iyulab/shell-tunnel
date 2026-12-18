@@ -24,6 +24,8 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   content is written. A replaced file no longer keeps its alternate data streams, compression or
   encryption. Who owns a file is still not recorded on Windows; `docs/USAGE.md` §3.5 says in which
   folders not to use a restore for that reason.
+- **`--tunnel` finds the URL of a provider that prints it and exits at once.** It could be reported
+  as never having published one.
 
 ## 0.37.0 — 2026-12-18
 
