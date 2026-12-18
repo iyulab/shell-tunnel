@@ -3,6 +3,26 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## 0.37.1 — unreleased
+
+### Fixed
+
+- **A restored file belongs to whom it belonged when it was saved, on Unix with a server running
+  as root (security).** 0.37.0 gave it to the owner of the directory it was in, or of the file that
+  had taken its place. Someone who could write to a directory, but not read another account's file in
+  it, could remove that file, wait for the folder to be restored, and find its content theirs to
+  read. The same went for a directory closed to others that they replaced with their own: what was
+  restored into it was open to them. A checkpoint now records the owner and group, and a restore
+  gives both back, to directories before anything is put into them. A checkpoint 0.37.0 took does
+  not have them, and what comes back from it belongs to the server's account: take a new one.
+- **A restored file or directory whose group could not be given back is not opened to the group it
+  got instead**, on Unix with a server that is not root.
+
+### Documentation
+
+- `docs/USAGE.md` §3.5 says in which folders not to use a restore on Windows, where a restored file
+  does not get back an access list of its own.
+
 ## 0.37.0 — 2026-12-18
 
 ### Added

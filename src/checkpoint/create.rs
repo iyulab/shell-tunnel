@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use super::beneath;
-use super::store::{Entry, Held, Record, Stamp, FORMAT};
+use super::store::{Entry, Held, Owner, Record, Stamp, FORMAT};
 use super::walk::{walk, Found};
 use super::{Failure, FailureReason, Inner, Kind, Progress, SkipReason, Skipped, State, Summary};
 use crate::fs::sha256::Hasher;
@@ -134,6 +134,7 @@ enum Captured {
 struct Kept {
     stamp: Stamp,
     mode: Option<u32>,
+    owner: Option<Owner>,
     hash: String,
 }
 
@@ -241,6 +242,7 @@ impl<'a> Saving<'a> {
                 Found::Dir { path, meta } => entries.push(Entry::Dir {
                     path,
                     mode: mode_of(&meta),
+                    owner: owner_of(&meta),
                 }),
                 Found::Link { path, target, kind } => {
                     entries.push(Entry::Link { path, target, kind })
@@ -284,6 +286,7 @@ impl<'a> Saving<'a> {
             path,
             stamp: kept.stamp,
             mode: kept.mode,
+            owner: kept.owner,
             objects: vec![kept.hash],
         }
     }
@@ -344,6 +347,7 @@ impl<'a> Saving<'a> {
         (now == *stamp && settled && within_limit && stored).then(|| Kept {
             stamp: now,
             mode: mode_of(meta),
+            owner: owner_of(meta),
             hash: hash.clone(),
         })
     }
@@ -438,6 +442,7 @@ impl<'a> Saving<'a> {
         let kept = Kept {
             stamp,
             mode: mode_of(&after),
+            owner: owner_of(&after),
             hash: hash.clone(),
         };
         if !self.storing || self.inner.lock().shelf.objects.contains(&hash) {
@@ -731,6 +736,17 @@ fn mode_of(meta: &Metadata) -> Option<u32> {
 
 #[cfg(not(unix))]
 fn mode_of(_meta: &Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn owner_of(meta: &Metadata) -> Option<Owner> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.uid(), meta.gid()))
+}
+
+#[cfg(not(unix))]
+fn owner_of(_meta: &Metadata) -> Option<Owner> {
     None
 }
 

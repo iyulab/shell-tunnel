@@ -1450,8 +1450,8 @@ curl -s -H "Authorization: Bearer $KEY" \
 ```
 
 `written` and `removed` count files, directories and links; one that changes kind is in
-both. A file differs when its content or, on Unix, its permissions do — a modification
-time alone is no difference, and is not brought back. A dry run's result is kept until
+both. A file differs when its content or, on Unix, its permissions do (and for a server
+running as root, its owner or group) — a modification time alone is no difference, and is not brought back. A dry run's result is kept until
 the next one for that checkpoint or until the server stops; a restore's outlasts a
 restart. `kept` is what is left as it is:
 
@@ -1495,15 +1495,25 @@ restore and after it. On Windows a file that was checked cannot be written to un
 is replaced or removed; on Unix there is a moment between the two in which a write would
 be lost.
 
-A restored file is a new file: it belongs to the server's account, or where the server
-runs as root to the owner of the file it replaces or of the directory it is in, and it no
-longer shares its content with other names it had. On Windows a replaced file keeps its
-access list and attributes, and a new one takes the directory's.
+A restored file is a new file: it belongs to the server's account — on Unix, where that is
+root, to the user and group it had when it was saved — and it no longer shares its content
+with other names it had. A server running as root also gives back a file or directory that
+belongs to someone else by now; any other server leaves the owner as it is, and gives a
+file it writes the group it had only if its account is in that group. Where the group is
+not the one that was saved, the group gets no more than everyone else has. A checkpoint
+0.37.0 took does not say whose anything was: what is written from it belongs to the
+server's account. With `paths`, the directories above what you name are left as they are,
+so check who can get into those first.
+
+**Windows: do not restore a folder that people who must not read each other's files can
+write to.** A replaced file keeps the access list of the file that is there now, and a new
+one takes the directory's, so a file that had a stricter one of its own can come back
+readable to more people.
 
 Links are recorded as links and not followed. Consistency is per file, not one instant
 of the whole folder: a caller that needs an instant stops its processes first. Of
-permissions, only the Unix read, write and execute bits are recorded; owners, access
-control lists, extended attributes and Windows file attributes are not.
+permissions, the Unix read, write and execute bits and the owner and group are recorded;
+access control lists, extended attributes and Windows file attributes are not.
 
 **Failure.** A checkpoint that ends `failed` carries `failure: {"reason","message"}`:
 `store_full` (it does not fit), `interrupted` (the server stopped before it finished),

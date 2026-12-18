@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::store::LinkKind;
+use super::store::{LinkKind, Owner};
 use super::FailedReason;
 use crate::fs::sha256::Hasher;
 
@@ -37,13 +37,14 @@ impl Parent {
         name: &str,
         replacing: Option<&str>,
         mode: Option<u32>,
+        owner: Option<Owner>,
         fill: &mut dyn FnMut(&mut File) -> Done,
     ) -> Done {
-        self.held.put_file(name, replacing, mode, fill)
+        self.held.put_file(name, replacing, mode, owner, fill)
     }
 
-    pub(super) fn make_dir(&self, name: &str) -> Done {
-        self.held.make_dir(name)
+    pub(super) fn make_dir(&self, name: &str, owner: Option<Owner>) -> Done {
+        self.held.make_dir(name, owner)
     }
 
     pub(super) fn make_link(&self, name: &str, target: &str, kind: LinkKind) -> Done {
@@ -65,15 +66,31 @@ impl Parent {
         self.held.remove_dir(name)
     }
 
+    /// Give a directory that stays back to whom it belonged, and close it to
+    /// everyone else until it gets its mode: what goes into it next may be
+    /// protected by nothing but the directory. Nothing to do on Windows.
+    pub(super) fn take_back_dir(&self, name: &str, owner: Option<Owner>) -> Done {
+        self.held.take_back_dir(name, owner)
+    }
+
     /// Set who may do what with a directory. Nothing to do on Windows.
-    pub(super) fn set_dir_mode(&self, name: &str, mode: u32) -> Done {
-        self.held.set_dir_mode(name, mode)
+    pub(super) fn set_dir_mode(&self, name: &str, mode: u32, owner: Option<Owner>) -> Done {
+        self.held.set_dir_mode(name, mode, owner)
     }
 
     /// Remove what an interrupted restore left beside an entry.
     pub(super) fn discard(&self, name: &str) -> Done {
         self.held.discard(name)
     }
+}
+
+/// Whether this server can give a file to someone else: only root can.
+pub(super) fn can_give() -> bool {
+    #[cfg(unix)]
+    // SAFETY: takes nothing and cannot fail.
+    return unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    false
 }
 
 /// The name of a file being written, before it takes the place it is for.
@@ -121,7 +138,7 @@ mod imp {
 
     use super::{hash_of, part_name, Done};
     use crate::checkpoint::beneath;
-    use crate::checkpoint::store::LinkKind;
+    use crate::checkpoint::store::{LinkKind, Owner};
     use crate::checkpoint::FailedReason;
 
     impl From<io::Error> for FailedReason {
@@ -236,10 +253,11 @@ mod imp {
             name: &str,
             replacing: Option<&str>,
             mode: Option<u32>,
+            owner: Option<Owner>,
             fill: &mut dyn FnMut(&mut File) -> Done,
         ) -> Done {
             let mut part = self.open(&self.part, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
-            let result = self.fill_and_place(&mut part, name, replacing, mode, fill);
+            let result = self.fill_and_place(&mut part, name, replacing, mode, owner, fill);
             if result.is_err() {
                 let _ = self.unlink(&self.part, 0);
             }
@@ -252,19 +270,22 @@ mod imp {
             name: &str,
             replacing: Option<&str>,
             mode: Option<u32>,
+            owner: Option<Owner>,
             fill: &mut dyn FnMut(&mut File) -> Done,
         ) -> Done {
             fill(part)?;
-            let owner = match replacing {
-                Some(hash) => self.verified(name, hash)?.metadata()?,
+            match replacing {
+                Some(hash) => {
+                    self.verified(name, hash)?;
+                }
                 None => match self.look(name) {
-                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => self.dir.metadata()?,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
                     Err(e) => return Err(e.into()),
                     Ok(_) => return Err(FailedReason::Changed),
                 },
-            };
-            give(part, &owner)?;
-            part.set_permissions(PermissionsExt::from_mode(mode.unwrap_or(0o644)))?;
+            }
+            give(part, owner);
+            set_mode(part, mode.unwrap_or(0o644), owner)?;
             let (from, to) = (c_name(&self.part)?, c_name(name)?);
             let dir = self.dir.as_raw_fd();
             // SAFETY: the descriptor is open and both names NUL-terminated.
@@ -272,13 +293,13 @@ mod imp {
             Ok(())
         }
 
-        pub(super) fn make_dir(&self, name: &str) -> Done {
+        pub(super) fn make_dir(&self, name: &str, owner: Option<Owner>) -> Done {
             let c = c_name(name)?;
             // Closed to others until it has the mode it is meant to have.
             // SAFETY: the descriptor is open and the name NUL-terminated.
             checked(unsafe { libc::mkdirat(self.dir.as_raw_fd(), c.as_ptr(), 0o700) })?;
             let made = self.open(name, libc::O_RDONLY | libc::O_DIRECTORY)?;
-            give(&made, &self.dir.metadata()?)?;
+            give(&made, owner);
             Ok(())
         }
 
@@ -332,9 +353,16 @@ mod imp {
             }
         }
 
-        pub(super) fn set_dir_mode(&self, name: &str, mode: u32) -> Done {
+        pub(super) fn take_back_dir(&self, name: &str, owner: Option<Owner>) -> Done {
             let directory = self.open(name, libc::O_RDONLY | libc::O_DIRECTORY)?;
-            Ok(directory.set_permissions(PermissionsExt::from_mode(mode))?)
+            // In this order: whoever owns it could open it again.
+            give(&directory, owner);
+            Ok(directory.set_permissions(PermissionsExt::from_mode(0o700))?)
+        }
+
+        pub(super) fn set_dir_mode(&self, name: &str, mode: u32, owner: Option<Owner>) -> Done {
+            let directory = self.open(name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            Ok(set_mode(&directory, mode, owner)?)
         }
 
         pub(super) fn discard(&self, name: &str) -> Done {
@@ -342,16 +370,34 @@ mod imp {
         }
     }
 
-    /// Hand what was made to the owner of `like`, when it is someone else's: a
-    /// server running as root would otherwise leave files in a user's folder
-    /// that the user cannot change. Only root can, so a refusal is no failure.
-    fn give(made: &File, like: &std::fs::Metadata) -> io::Result<()> {
-        let now = made.metadata()?;
-        if (now.uid(), now.gid()) != (like.uid(), like.gid()) {
-            // SAFETY: the descriptor is open.
-            unsafe { libc::fchown(made.as_raw_fd(), like.uid(), like.gid()) };
+    /// Hand what was made to whom it belonged when it was saved, and to nobody
+    /// else: the owner of the directory, or of what took its place since, may
+    /// not be one who could read it. Only root can, so a refusal is no failure;
+    /// the group alone can also be given by one who is in it.
+    fn give(made: &File, owner: Option<Owner>) {
+        let Some((user, group)) = owner else { return };
+        let made = made.as_raw_fd();
+        // SAFETY: the descriptor is open; `MAX` leaves the user as it is.
+        unsafe {
+            if libc::fchown(made, user, group) != 0 {
+                libc::fchown(made, libc::uid_t::MAX, group);
+            }
         }
-        Ok(())
+    }
+
+    fn set_mode(made: &File, mode: u32, owner: Option<Owner>) -> io::Result<()> {
+        let group = made.metadata()?.gid();
+        let mode = mode_under(mode, owner.map(|(_, group)| group), group);
+        made.set_permissions(PermissionsExt::from_mode(mode))
+    }
+
+    /// What `mode` allowed the group `meant` is not for the group it has now to
+    /// have, when that is another: its members were among the others.
+    pub(super) fn mode_under(mode: u32, meant: Option<u32>, now: u32) -> u32 {
+        if meant == Some(now) {
+            return mode;
+        }
+        mode & !0o070 | mode & (mode & 0o007) << 3
     }
 }
 
@@ -379,7 +425,7 @@ mod imp {
 
     use super::{hash_of, part_name, Done};
     use crate::checkpoint::beneath;
-    use crate::checkpoint::store::LinkKind;
+    use crate::checkpoint::store::{LinkKind, Owner};
     use crate::checkpoint::FailedReason;
 
     const ERROR_ACCESS_DENIED: i32 = 5;
@@ -452,6 +498,7 @@ mod imp {
             name: &str,
             replacing: Option<&str>,
             _mode: Option<u32>,
+            _owner: Option<Owner>,
             fill: &mut dyn FnMut(&mut File) -> Done,
         ) -> Done {
             let mut part = OpenOptions::new()
@@ -492,7 +539,7 @@ mod imp {
             Ok(replaced?)
         }
 
-        pub(super) fn make_dir(&self, name: &str) -> Done {
+        pub(super) fn make_dir(&self, name: &str, _owner: Option<Owner>) -> Done {
             Ok(fs::create_dir(self.path.join(name))?)
         }
 
@@ -544,7 +591,11 @@ mod imp {
             Ok(dispose(&directory)?)
         }
 
-        pub(super) fn set_dir_mode(&self, _name: &str, _mode: u32) -> Done {
+        pub(super) fn take_back_dir(&self, _name: &str, _owner: Option<Owner>) -> Done {
+            Ok(())
+        }
+
+        pub(super) fn set_dir_mode(&self, _name: &str, _mode: u32, _: Option<Owner>) -> Done {
             Ok(())
         }
 
@@ -746,7 +797,7 @@ mod imp {
     use std::path::Path;
 
     use super::Done;
-    use crate::checkpoint::store::LinkKind;
+    use crate::checkpoint::store::{LinkKind, Owner};
     use crate::checkpoint::FailedReason;
 
     impl From<io::Error> for FailedReason {
@@ -768,11 +819,12 @@ mod imp {
             _: &str,
             _: Option<&str>,
             _: Option<u32>,
+            _: Option<Owner>,
             _: &mut dyn FnMut(&mut File) -> Done,
         ) -> Done {
             match *self {}
         }
-        pub(super) fn make_dir(&self, _: &str) -> Done {
+        pub(super) fn make_dir(&self, _: &str, _: Option<Owner>) -> Done {
             match *self {}
         }
         pub(super) fn make_link(&self, _: &str, _: &str, _: LinkKind) -> Done {
@@ -787,7 +839,10 @@ mod imp {
         pub(super) fn remove_dir(&self, _: &str) -> Done {
             match *self {}
         }
-        pub(super) fn set_dir_mode(&self, _: &str, _: u32) -> Done {
+        pub(super) fn take_back_dir(&self, _: &str, _: Option<Owner>) -> Done {
+            match *self {}
+        }
+        pub(super) fn set_dir_mode(&self, _: &str, _: u32, _: Option<Owner>) -> Done {
             match *self {}
         }
         pub(super) fn discard(&self, _: &str) -> Done {
@@ -847,7 +902,7 @@ mod tests {
 
     fn put(parent: &Parent, name: &str, replacing: Option<&[u8]>, content: &[u8]) -> Done {
         let replacing = replacing.map(hash);
-        parent.put_file(name, replacing.as_deref(), Some(0o640), &mut |file| {
+        parent.put_file(name, replacing.as_deref(), Some(0o640), None, &mut |file| {
             Ok(file.write_all(content)?)
         })
     }
@@ -864,12 +919,23 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(sub.join("f")).expect("meta").permissions();
-            assert_eq!(mode.mode() & 0o777, 0o640);
+            assert_eq!(mode.mode() & 0o777, 0o600, "whose it was is not known");
         }
         drop(parent);
         assert_eq!(fx.names(&sub), ["f"]);
         fx.hold().remove_file("f", &hash(b"two")).expect("remove");
         assert!(fx.names(&sub).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_it_was_not_shared_with_gets_no_more_than_everyone_does() {
+        use imp::mode_under;
+        assert_eq!(mode_under(0o640, Some(5), 5), 0o640);
+        assert_eq!(mode_under(0o640, Some(5), 6), 0o600);
+        assert_eq!(mode_under(0o640, None, 6), 0o600);
+        assert_eq!(mode_under(0o775, Some(5), 6), 0o755);
+        assert_eq!(mode_under(0o604, Some(5), 6), 0o604, "kept from the group");
     }
 
     /// There is a copy only of the content that was saved.
@@ -888,7 +954,7 @@ mod tests {
             parent.remove_file("f", &hash(b"saved")),
             Err(FailedReason::Changed)
         );
-        assert_eq!(parent.make_dir("f"), Err(FailedReason::Changed));
+        assert_eq!(parent.make_dir("f", None), Err(FailedReason::Changed));
         drop(parent);
         assert_eq!(fs::read(&file).expect("read"), b"written since");
         assert_eq!(fx.names(&fx.root().join("sub")), ["f"]);
@@ -925,7 +991,7 @@ mod tests {
         let file = fx.root().join("sub/f");
         fs::write(&file, b"old").expect("write");
         let parent = fx.hold();
-        let result = parent.put_file("f", Some(&hash(b"old")), None, &mut |part| {
+        let result = parent.put_file("f", Some(&hash(b"old")), None, None, &mut |part| {
             part.write_all(b"half")?;
             Err(FailedReason::Damaged)
         });
@@ -939,7 +1005,7 @@ mod tests {
     fn a_directory_goes_only_when_it_is_empty() {
         let fx = Folder::new();
         let parent = fx.hold();
-        parent.make_dir("d").expect("make");
+        parent.make_dir("d", None).expect("make");
         let inside = fx.root().join("sub/d/new");
         fs::write(&inside, b"x").expect("write");
         assert_eq!(parent.remove_dir("d"), Err(FailedReason::NotEmpty));
@@ -995,7 +1061,7 @@ mod tests {
         }
 
         put(&parent, "new", None, b"x").expect("put");
-        parent.make_dir("d").expect("mkdir");
+        parent.make_dir("d", None).expect("mkdir");
         assert_eq!(
             parent.remove_file("f", &hash(b"old")),
             Err(FailedReason::Changed)

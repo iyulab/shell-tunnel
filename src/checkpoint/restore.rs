@@ -29,6 +29,23 @@ pub(super) struct Plan<'a> {
     pub kept: Vec<Kept>,
 }
 
+/// What this server could bring back. A difference it could not undo is not
+/// counted as one.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Able {
+    pub links: bool,
+    pub owners: bool,
+}
+
+impl Able {
+    fn of(inner: &Inner) -> Self {
+        Self {
+            links: inner.can_link,
+            owners: place::can_give(),
+        }
+    }
+}
+
 /// Say what a restore would do, changing neither the folder nor the store.
 pub(super) fn rehearse(inner: &Inner, target: &Record, paths: Option<&[String]>) -> Restore {
     let mut result = Restore {
@@ -49,7 +66,7 @@ pub(super) fn rehearse(inner: &Inner, target: &Record, paths: Option<&[String]>)
         &target.entries,
         &target.summary.skipped,
         paths,
-        inner.can_link,
+        Able::of(inner),
     );
     result.failed = damaged(&plan, &inner.store);
     if !result.failed.is_empty() {
@@ -80,7 +97,7 @@ pub(super) fn run(
         &target.entries,
         &target.summary.skipped,
         paths,
-        inner.can_link,
+        Able::of(&inner),
     );
     // Asked of everything before anything changes: not starting is better than
     // a folder that is half one thing and half the other.
@@ -195,11 +212,14 @@ fn apply(inner: &Inner, plan: &Plan<'_>, now: &[Entry], result: &mut Restore) {
         if let Entry::Dir {
             path,
             mode: Some(mode),
+            owner,
         } = entry
         {
             if mode & 0o700 != 0o700 {
                 // What this would have made possible fails by itself.
-                let _ = hand.at(path, |parent, name| parent.set_dir_mode(name, mode | 0o700));
+                let _ = hand.at(path, |parent, name| {
+                    parent.set_dir_mode(name, mode | 0o700, *owner)
+                });
             }
         }
     }
@@ -224,18 +244,25 @@ fn apply(inner: &Inner, plan: &Plan<'_>, now: &[Entry], result: &mut Restore) {
     for entry in &plan.write {
         let there = staying.get(entry.path()).copied();
         let written = hand.at(entry.path(), |parent, name| match entry {
-            Entry::Dir { .. } if there.is_some() => Ok(()),
-            Entry::Dir { .. } => parent.make_dir(name),
+            Entry::Dir { owner, .. } if there.is_some() => parent.take_back_dir(name, *owner),
+            Entry::Dir { owner, .. } => parent.make_dir(name, *owner),
             Entry::Link { target, kind, .. } => parent.make_link(name, target, *kind),
-            Entry::File { mode, objects, .. } => {
+            Entry::File {
+                mode,
+                owner,
+                objects,
+                ..
+            } => {
                 let replacing = there.map(only_object).transpose()?;
-                parent.put_file(name, replacing, *mode, &mut |file| {
+                parent.put_file(name, replacing, *mode, *owner, &mut |file| {
                     fill(&inner.store, objects, file)
                 })
             }
         });
         match (written, entry) {
-            (Ok(()), Entry::Dir { mode, .. }) => modes.push((entry.path(), *mode)),
+            (Ok(()), Entry::Dir { mode, owner, .. }) => {
+                modes.push((entry.path(), *mode, *owner));
+            }
             (Ok(()), _) => result.written += 1,
             (Err(reason), _) => {
                 // Why it could not make way says more than that it did not.
@@ -246,9 +273,9 @@ fn apply(inner: &Inner, plan: &Plan<'_>, now: &[Entry], result: &mut Restore) {
 
     // Last, and from the inside out: one that may not be written to could not
     // have been filled.
-    for (path, mode) in modes.into_iter().rev() {
+    for (path, mode, owner) in modes.into_iter().rev() {
         let set = match mode {
-            Some(mode) => hand.at(path, |parent, name| parent.set_dir_mode(name, mode)),
+            Some(mode) => hand.at(path, |parent, name| parent.set_dir_mode(name, mode, owner)),
             None => Ok(()),
         };
         match set {
@@ -353,7 +380,7 @@ pub(super) fn compare<'a>(
     target: &'a [Entry],
     target_left_out: &[Skipped],
     paths: Option<&[String]>,
-    can_link: bool,
+    able: Able,
 ) -> Plan<'a> {
     let in_scope = |path: &str| paths.map_or(true, |all| all.iter().any(|p| covers(p, path)));
     // A path left out also stands for everything under it.
@@ -368,11 +395,11 @@ pub(super) fn compare<'a>(
     for entry in now
         .iter()
         .chain(target)
-        .filter(|e| !can_link && is_symlink(e))
+        .filter(|e| !able.links && is_symlink(e))
     {
         let path = entry.path();
         let stays = matches!((present.get(path), wanted.get(path)),
-            (Some(a), Some(b)) if same(a, b));
+            (Some(a), Some(b)) if same(a, b, able));
         if in_scope(path) && !stays {
             kept.insert(path.to_string(), KeptReason::LinkPrivilege);
         }
@@ -416,7 +443,7 @@ pub(super) fn compare<'a>(
             continue;
         }
         let current = present.get(path).copied();
-        if current.is_some_and(|current| same(current, entry)) {
+        if current.is_some_and(|current| same(current, entry, able)) {
             continue;
         }
         // Asked for by itself: the directories it goes into may be gone, or be
@@ -473,7 +500,15 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 
 /// Whether a path already is what the checkpoint says. When a file was last
 /// changed is not part of it.
-fn same(now: &Entry, target: &Entry) -> bool {
+fn same(now: &Entry, target: &Entry, able: Able) -> bool {
+    let owned_alike = match (now.owner(), target.owner()) {
+        (Some(a), Some(b)) if able.owners => a == b,
+        _ => true,
+    };
+    owned_alike && same_but_for_owner(now, target)
+}
+
+fn same_but_for_owner(now: &Entry, target: &Entry) -> bool {
     match (now, target) {
         (Entry::Dir { mode: a, .. }, Entry::Dir { mode: b, .. }) => a == b,
         (
@@ -517,6 +552,7 @@ mod tests {
         Entry::Dir {
             path: path.to_string(),
             mode: Some(0o755),
+            owner: None,
         }
     }
 
@@ -530,6 +566,7 @@ mod tests {
                 file: None,
             },
             mode: Some(0o644),
+            owner: None,
             objects: vec![content.to_string()],
         }
     }
@@ -566,7 +603,10 @@ mod tests {
             target,
             target_left_out,
             paths.as_deref(),
-            true,
+            Able {
+                links: true,
+                owners: true,
+            },
         );
         let names = |entries: &[&Entry]| entries.iter().map(|e| e.path().to_string()).collect();
         (
@@ -610,10 +650,38 @@ mod tests {
         let closed = Entry::Dir {
             path: "d".to_string(),
             mode: Some(0o700),
+            owner: None,
         };
         assert_eq!(
             plan(&[dir("d")], &[], &[closed], &[], None),
             seen(&["d"], &[], &[])
+        );
+    }
+
+    /// A directory someone else made in place of the one that was saved would
+    /// let them at what is put back into it.
+    #[test]
+    fn belonging_to_someone_else_is_a_difference_where_it_can_be_undone() {
+        let of = |user| {
+            [Entry::Dir {
+                path: "d".to_string(),
+                mode: Some(0o700),
+                owner: Some((user, user)),
+            }]
+        };
+        let (now, target) = (of(1), of(2));
+        let written = |owners| {
+            let able = Able {
+                links: true,
+                owners,
+            };
+            compare(&now, &[], &target, &[], None, able).write.len()
+        };
+        assert_eq!((written(true), written(false)), (1, 0));
+        assert_eq!(
+            plan(&[dir("d")], &[], &target, &[], None).0.len(),
+            1,
+            "the mode alone"
         );
     }
 
@@ -730,7 +798,17 @@ mod tests {
             link("same", "x"),
         ];
         let target = [link("f", "x"), link("same", "x")];
-        let plan = compare(&now, &[], &target, &[], None, false);
+        let plan = compare(
+            &now,
+            &[],
+            &target,
+            &[],
+            None,
+            Able {
+                links: false,
+                owners: false,
+            },
+        );
         assert!(plan.write.is_empty() && plan.remove.is_empty(), "{plan:?}");
         let kept: Vec<_> = plan
             .kept

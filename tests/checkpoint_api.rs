@@ -1061,6 +1061,29 @@ fn records_left(api: &Api) -> bool {
         })
 }
 
+/// Whom to give a restored file to is only known from the checkpoint: whoever
+/// owns the directory by then, or a file put in its place, may be someone who
+/// could not read it. Giving it away takes root, so what is checked here is
+/// that it is written down.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checkpoint_records_whose_everything_was() {
+    use std::os::unix::fs::MetadataExt;
+    let api = Api::new();
+    std::fs::create_dir(api.file("d")).expect("mkdir");
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    let record = api.dir.path().join(format!("store/checkpoints/{id}.json"));
+    let record = std::fs::read_to_string(record).expect("read");
+    let record: Value = serde_json::from_str(&record).expect("json");
+    let entries = record["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        let path = api.file(entry["path"].as_str().expect("path"));
+        let meta = std::fs::metadata(path).expect("meta");
+        assert_eq!(entry["owner"], json!([meta.uid(), meta.gid()]), "{entry}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn permissions_come_back_with_what_they_close() {

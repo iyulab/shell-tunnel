@@ -51,6 +51,10 @@ pub(super) struct Stamp {
     pub file: Option<u64>,
 }
 
+/// Unix: the user and the group something belongs to. Not there in a record
+/// 0.37.0 wrote; what is brought back from one stays the server's account's.
+pub(super) type Owner = (u32, u32);
+
 /// One path in a checkpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -60,6 +64,8 @@ pub(super) enum Entry {
         /// Unix: who may do what, without the set-id and sticky bits.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Owner>,
     },
     File {
         path: String,
@@ -67,6 +73,8 @@ pub(super) enum Entry {
         /// As for a directory.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Owner>,
         /// The content, in order. One object today; a list so that a file can
         /// be stored in pieces without changing the layout.
         objects: Vec<String>,
@@ -93,6 +101,13 @@ impl Entry {
     pub(super) fn path(&self) -> &str {
         match self {
             Entry::Dir { path, .. } | Entry::File { path, .. } | Entry::Link { path, .. } => path,
+        }
+    }
+
+    pub(super) fn owner(&self) -> Option<Owner> {
+        match self {
+            Entry::Dir { owner, .. } | Entry::File { owner, .. } => *owner,
+            Entry::Link { .. } => None,
         }
     }
 
