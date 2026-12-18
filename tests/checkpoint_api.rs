@@ -842,6 +842,32 @@ async fn a_restore_brings_the_folder_back_and_can_itself_be_undone() {
     );
 }
 
+/// Content goes into the store in batches; this is more than one of them, with
+/// content that comes up again within a batch and after it.
+#[tokio::test]
+async fn many_files_are_all_stored_and_come_back() {
+    let api = Api::new();
+    for i in 0..200 {
+        std::fs::write(api.file(&format!("f{i}")), format!("content {}", i % 150)).expect("write");
+    }
+    let before = tree(&api);
+    let made = api.created().await;
+    assert_eq!(
+        (&made["state"], &made["files"]),
+        (&json!("ready"), &json!(201))
+    );
+    let left = std::fs::read_dir(api.dir.path().join("store/tmp")).expect("tmp");
+    assert_eq!(left.count(), 0);
+
+    for i in 0..200 {
+        std::fs::remove_file(api.file(&format!("f{i}"))).expect("remove");
+    }
+    let id = made["id"].as_str().expect("id");
+    let result = api.restored(id, json!({})).await;
+    assert_eq!(result["outcome"], "completed", "{result}");
+    assert_eq!(tree(&api), before);
+}
+
 /// Nothing holds a copy of it: not the checkpoint, which is older, nor the one
 /// taken before restoring, which could not.
 #[tokio::test]

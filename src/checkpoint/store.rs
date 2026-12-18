@@ -314,13 +314,15 @@ impl Store {
         sync_parent(path)
     }
 
-    /// Give a synced temporary file its place as the object `hash`.
+    /// Create the directory the object `hash` goes into.
+    pub(super) fn make_shard(&self, hash: &str) -> io::Result<()> {
+        private::create_dir(&self.dir.join(OBJECTS).join(&hash[..2]))
+    }
+
+    /// Give a synced temporary file its place as the object `hash`, in a
+    /// directory that is there.
     pub(super) fn keep_object(&self, temporary: &Path, hash: &str) -> io::Result<()> {
-        let path = self.object_path(hash);
-        if let Some(shard) = path.parent() {
-            private::create_dir(shard)?;
-        }
-        fs::rename(temporary, path)
+        fs::rename(temporary, self.object_path(hash))
     }
 
     /// Make the names of newly stored objects durable.

@@ -3,6 +3,14 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## 0.38.0 — unreleased
+
+### Changed
+
+- **A first checkpoint of many small files takes less time on Linux**, where waiting for the disk
+  after each file was most of it: several are now waited for together. Nothing is relied on before
+  it is on disk, as before.
+
 ## 0.37.2 — 2026-12-19
 
 ### Fixed

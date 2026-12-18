@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::beneath;
 use super::store::{Entry, Guard, Held, Record, Stamp, FORMAT};
@@ -22,6 +22,12 @@ use crate::fs::sha256::Hasher;
 const RACY_MS: i128 = 2_000;
 
 const READ_CHUNK: usize = 64 * 1024;
+
+/// How many new objects are synced together, each held open until then, and on
+/// how many threads. One at a time, waiting for the disk is most of the time a
+/// first checkpoint of many small files takes.
+const BATCH: usize = 64;
+const SYNCERS: usize = 8;
 
 /// How often a file that changes while being read is tried.
 const ATTEMPTS: usize = 2;
@@ -150,6 +156,10 @@ struct Saving<'a> {
     progress: &'a Progress,
     /// Objects this job added, to be taken out again if it fails.
     added: Vec<String>,
+    /// The last of them, written and not yet synced, so not yet in their place.
+    waiting_for_disk: Vec<(Staged, String)>,
+    /// The directories for objects this job has seen to.
+    shards: HashSet<String>,
     /// Whether content goes into the store, or is only read and hashed.
     storing: bool,
     /// A checkpoint that stays whatever the limits say: the one being restored.
@@ -173,6 +183,8 @@ impl<'a> Saving<'a> {
             inner,
             progress,
             added: Vec::new(),
+            waiting_for_disk: Vec::new(),
+            shards: HashSet::new(),
             storing: true,
             spared: None,
         }
@@ -188,6 +200,7 @@ impl<'a> Saving<'a> {
         } = self.gather(&previous)?;
 
         if !waiting.is_empty() {
+            self.settle()?;
             self.make_room(&entries, &needed)?;
             for (path, location) in waiting {
                 match self.capture(&location)? {
@@ -210,8 +223,9 @@ impl<'a> Saving<'a> {
         done.bytes = self.progress.bytes.load(Ordering::Relaxed);
         done.skipped = skipped;
 
-        // Every object is synced; their names next, and only then the record
+        // Every object is synced, their names next, and only then the record
         // that says they can be relied on.
+        self.settle()?;
         self.inner.store.sync_objects(&self.added)?;
         self.inner.store.write_record(&Record {
             format: FORMAT,
@@ -449,10 +463,29 @@ impl<'a> Saving<'a> {
         let Some(staged) = staged else {
             return Ok(Some(Captured::NoRoom { hash, size }));
         };
-        staged.keep(&self.inner.store, &hash)?;
         self.inner.lock().shelf.objects.insert(hash.clone(), size);
-        self.added.push(hash);
+        self.added.push(hash.clone());
+        self.waiting_for_disk.push((staged, hash));
+        if self.waiting_for_disk.len() >= BATCH {
+            self.settle()?;
+        }
         Ok(Some(Captured::Held(kept)))
+    }
+
+    /// Put what was written in its place, once it is on disk: an object found
+    /// there after a crash has to be whole.
+    fn settle(&mut self) -> io::Result<()> {
+        let batch = std::mem::take(&mut self.waiting_for_disk);
+        sync_all(&batch)?;
+        for (staged, hash) in batch {
+            let shard = &hash[..2];
+            if !self.shards.contains(shard) {
+                self.inner.store.make_shard(&hash)?;
+                self.shards.insert(shard.to_string());
+            }
+            staged.keep(&self.inner.store, &hash)?;
+        }
+        Ok(())
     }
 
     /// Remove older checkpoints until `needed` fits — or, when removing every
@@ -556,6 +589,7 @@ impl<'a> Saving<'a> {
 
     /// Take out what a failed job added.
     fn discard(&mut self) {
+        self.waiting_for_disk.clear();
         for hash in self.added.drain(..) {
             match self.inner.store.remove_object(&hash) {
                 Ok(()) => {
@@ -615,8 +649,8 @@ impl Staged {
         })
     }
 
+    /// Only what is synced may be kept.
     fn keep(mut self, store: &super::store::Store, hash: &str) -> io::Result<()> {
-        self.file.sync_all()?;
         store.keep_object(&self.path, hash)?;
         self.kept = true;
         Ok(())
@@ -629,6 +663,30 @@ impl Drop for Staged {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// Sync every file, several at a time, and answer with the first failure.
+fn sync_all(batch: &[(Staged, String)]) -> io::Result<()> {
+    let next = AtomicUsize::new(0);
+    let sync = || -> io::Result<()> {
+        while let Some((staged, _)) = batch.get(next.fetch_add(1, Ordering::Relaxed)) {
+            staged.file.sync_all()?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|threads| {
+        // Where no thread can be had, this one does the rest by itself.
+        let others: Vec<_> = (1..SYNCERS.min(batch.len()))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(threads, sync).ok())
+            .collect();
+        let mut result = sync();
+        for other in others {
+            let ended = other.join();
+            let ended = ended.unwrap_or_else(|_| Err(io::Error::other("syncing panicked")));
+            result = result.and(ended);
+        }
+        result
+    })
 }
 
 /// Why a job cannot go on: the store, or the folder itself, failed.
