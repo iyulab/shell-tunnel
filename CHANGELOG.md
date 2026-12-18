@@ -26,6 +26,8 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   folders not to use a restore for that reason.
 - **`--tunnel` finds the URL of a provider that prints it and exits at once.** It could be reported
   as never having published one.
+- **A session is no longer reported as running once a WebSocket caller has its command's result.**
+  Asked for at that moment, the session could still answer `"running": true`.
 
 ## 0.37.0 — 2026-12-18
 

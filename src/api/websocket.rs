@@ -223,6 +223,10 @@ async fn handle_socket(
                             Some(res) => res,
                             None => handle.await,
                         };
+                        // Idle before the result is sent, not after: a caller
+                        // that asks on receiving it must not be told the command
+                        // is still running.
+                        drop(busy.take());
                         match outcome {
                             Ok(Ok(result)) => {
                                 state
