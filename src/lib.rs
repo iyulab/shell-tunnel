@@ -75,6 +75,7 @@ pub mod logging;
 pub mod output;
 mod process;
 pub mod relay;
+mod rotating;
 pub mod security;
 pub mod session;
 #[cfg(feature = "tls")]

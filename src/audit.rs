@@ -11,15 +11,14 @@
 //! across a run without putting a credential in a file that is, by design, kept
 //! around and often shipped elsewhere.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::ShellTunnelError;
+use crate::rotating::RotatingFile;
 use crate::Result;
 
 /// Who made a request, in terms safe to write down.
@@ -368,22 +367,7 @@ pub enum AuditSink {
     #[default]
     Disabled,
     /// Appended to a file, one JSON object per line.
-    File {
-        /// Path being appended to, kept for diagnostics.
-        path: PathBuf,
-        /// Size at which the file is rotated, if bounded.
-        max_bytes: Option<u64>,
-        state: Mutex<FileState>,
-    },
-}
-
-/// Open file plus what has been written to it.
-#[derive(Debug)]
-pub struct FileState {
-    writer: BufWriter<File>,
-    /// Bytes in the current file, tracked rather than stat-ed so rotation costs
-    /// nothing per event.
-    written: u64,
+    File(Mutex<RotatingFile>),
 }
 
 /// How large the trail is allowed to get before it rotates, unless told otherwise.
@@ -434,18 +418,19 @@ impl AuditSink {
     /// would be a retention policy — which belongs to whoever runs the machine,
     /// not to this process.
     pub fn file_with_limit(path: impl AsRef<Path>, max_bytes: Option<u64>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let (writer, written) = open_append(&path)?;
-        Ok(Self::File {
-            path,
-            max_bytes,
-            state: Mutex::new(FileState { writer, written }),
-        })
+        let path = path.as_ref();
+        let file = RotatingFile::open(path, max_bytes).map_err(|e| {
+            ShellTunnelError::Io(std::io::Error::new(
+                e.kind(),
+                format!("cannot open audit log {}: {e}", path.display()),
+            ))
+        })?;
+        Ok(Self::File(Mutex::new(file)))
     }
 
     /// Whether anything is being recorded.
     pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::File { .. })
+        matches!(self, Self::File(_))
     }
 
     /// Record one event from an async context, off the runtime's workers.
@@ -498,80 +483,33 @@ impl AuditSink {
     /// [`record_async`](Self::record_async), or call this inside a
     /// `spawn_blocking` body that is already running.
     pub fn record(&self, event: AuditEvent) {
-        let Self::File {
-            path,
-            max_bytes,
-            state,
-        } = self
-        else {
+        let Self::File(file) = self else {
             return;
         };
 
-        let line = match serde_json::to_string(&event) {
+        let mut line = match serde_json::to_string(&event) {
             Ok(line) => line,
             Err(e) => {
                 tracing::warn!(target: "audit", "cannot encode audit event: {e}");
                 return;
             }
         };
+        line.push('\n');
 
-        let Ok(mut state) = state.lock() else {
+        let Ok(mut file) = file.lock() else {
             tracing::warn!(target: "audit", "audit log lock poisoned; event dropped");
             return;
         };
 
-        // Rotated before the write, so the limit bounds the file rather than
-        // being the point at which it is already over.
-        if let Some(limit) = max_bytes {
-            if state.written + line.len() as u64 + 1 > *limit && state.written > 0 {
-                if let Err(e) = rotate(path, &mut state) {
-                    tracing::warn!(target: "audit", "cannot rotate audit log {}: {e}", path.display());
-                }
-            }
-        }
-
-        match writeln!(state.writer, "{line}").and_then(|()| state.writer.flush()) {
-            Ok(()) => state.written += line.len() as u64 + 1,
-            Err(e) => {
-                // Logged, not fatal: losing the trail should not take the server
-                // down, but it must not pass silently either.
-                tracing::warn!(target: "audit", "cannot write audit log {}: {e}", path.display());
-            }
+        let written = file.append(line.as_bytes(), |path, e| {
+            tracing::warn!(target: "audit", "cannot rotate audit log {}: {e}", path.display());
+        });
+        if let Err(e) = written {
+            // Logged, not fatal: losing the trail should not take the server
+            // down, but it must not pass silently either.
+            tracing::warn!(target: "audit", "cannot write audit log {}: {e}", file.path().display());
         }
     }
-}
-
-/// Open a file for appending, reporting how much is already in it.
-fn open_append(path: &Path) -> Result<(BufWriter<File>, u64)> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| {
-            ShellTunnelError::Io(std::io::Error::new(
-                e.kind(),
-                format!("cannot open audit log {}: {e}", path.display()),
-            ))
-        })?;
-    let written = file.metadata().map(|m| m.len()).unwrap_or(0);
-    Ok((BufWriter::new(file), written))
-}
-
-/// Move the current file aside and start a fresh one.
-fn rotate(path: &Path, state: &mut FileState) -> std::io::Result<()> {
-    state.writer.flush()?;
-
-    let rotated = path.with_extension(match path.extension() {
-        Some(ext) => format!("{}.1", ext.to_string_lossy()),
-        None => "1".to_string(),
-    });
-    // Replaces the previous generation: one is kept, deliberately.
-    std::fs::rename(path, &rotated)?;
-
-    let (writer, _) = open_append(path).map_err(std::io::Error::other)?;
-    state.writer = writer;
-    state.written = 0;
-    Ok(())
 }
 
 /// Milliseconds since the Unix epoch.
