@@ -113,7 +113,7 @@ enum Captured {
 /// A file whose content is stored.
 struct Kept {
     stamp: Stamp,
-    executable: bool,
+    mode: Option<u32>,
     hash: String,
 }
 
@@ -144,22 +144,19 @@ impl Saving<'_> {
         let root = self.inner.root.clone();
         walk(&root, &mut skipped, |found, skipped| {
             match found {
-                Found::Dir { path } => entries.push(Entry::Dir { path }),
-                Found::Link {
+                Found::Dir { path, meta } => entries.push(Entry::Dir {
                     path,
-                    target,
-                    directory,
-                } => entries.push(Entry::Link {
-                    path,
-                    target,
-                    directory,
+                    mode: mode_of(&meta),
                 }),
+                Found::Link { path, target, kind } => {
+                    entries.push(Entry::Link { path, target, kind })
+                }
                 Found::File {
                     path,
                     location,
                     meta,
                 } => {
-                    let captured = match self.unchanged(&previous, &path, &meta) {
+                    let captured = match self.unchanged(&previous, &path, &location, &meta) {
                         Some(kept) => Captured::Held(kept),
                         None => self.capture(&location)?,
                     };
@@ -225,7 +222,7 @@ impl Saving<'_> {
         Entry::File {
             path,
             stamp: kept.stamp,
-            executable: kept.executable,
+            mode: kept.mode,
             objects: vec![kept.hash],
         }
     }
@@ -259,12 +256,24 @@ impl Saving<'_> {
 
     /// The previous checkpoint's content for a file that shows no sign of
     /// having changed since.
-    fn unchanged(&self, previous: &Option<Previous>, path: &str, meta: &Metadata) -> Option<Kept> {
+    fn unchanged(
+        &self,
+        previous: &Option<Previous>,
+        path: &str,
+        location: &Path,
+        meta: &Metadata,
+    ) -> Option<Kept> {
         let Previous { taken, files } = previous.as_ref()?;
         let Entry::File { stamp, objects, .. } = files.get(path)? else {
             return None;
         };
-        let now = stamp_of(meta);
+        #[cfg(windows)]
+        let now = stamp_of(meta, beneath::identity_at(location));
+        #[cfg(not(windows))]
+        let now = {
+            let _ = location;
+            stamp_of(meta)
+        };
         let settled = modified_ms(&now) + RACY_MS < i128::from(*taken);
         let [hash] = objects.as_slice() else {
             return None;
@@ -273,7 +282,7 @@ impl Saving<'_> {
         let stored = self.inner.lock().shelf.objects.contains(hash);
         (now == *stamp && settled && within_limit && stored).then(|| Kept {
             stamp: now,
-            executable: is_executable(meta),
+            mode: mode_of(meta),
             hash: hash.clone(),
         })
     }
@@ -304,6 +313,7 @@ impl Saving<'_> {
         let Ok(before) = source.metadata() else {
             return skip(SkipReason::Unreadable);
         };
+        let started = stamp_of_open(&before, &source);
         if !before.is_file() {
             return skip(SkipReason::Unsupported);
         }
@@ -358,15 +368,15 @@ impl Saving<'_> {
         let Ok(after) = source.metadata() else {
             return skip(SkipReason::Unreadable);
         };
-        let stamp = stamp_of(&after);
-        if stamp != stamp_of(&before) || stamp.size != size {
+        let stamp = stamp_of_open(&after, &source);
+        if stamp != started || stamp.size != size {
             return Ok(None);
         }
 
         let hash = hasher.finish();
         let kept = Kept {
             stamp,
-            executable: is_executable(&after),
+            mode: mode_of(&after),
             hash: hash.clone(),
         };
         if self.inner.lock().shelf.objects.contains(&hash) {
@@ -584,7 +594,18 @@ impl From<io::Error> for Failure {
     }
 }
 
-fn stamp_of(meta: &Metadata) -> Stamp {
+/// The stamp of a file that is open.
+fn stamp_of_open(meta: &Metadata, file: &File) -> Stamp {
+    #[cfg(windows)]
+    return stamp_of(meta, beneath::identity(file));
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        stamp_of(meta)
+    }
+}
+
+fn stamp_of(meta: &Metadata, #[cfg(windows)] identity: beneath::Identity) -> Stamp {
     let modified = meta
         .modified()
         .ok()
@@ -607,7 +628,9 @@ fn stamp_of(meta: &Metadata) -> Stamp {
         use std::os::unix::fs::MetadataExt;
         (Some((meta.ctime(), meta.ctime_nsec())), Some(meta.ino()))
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (changed, file) = identity;
+    #[cfg(not(any(unix, windows)))]
     let (changed, file) = (None, None);
     Stamp {
         size: meta.len(),
@@ -638,14 +661,14 @@ fn modified_ms(stamp: &Stamp) -> i128 {
 }
 
 #[cfg(unix)]
-fn is_executable(meta: &Metadata) -> bool {
+fn mode_of(meta: &Metadata) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o111 != 0
+    Some(meta.permissions().mode() & 0o777)
 }
 
 #[cfg(not(unix))]
-fn is_executable(_meta: &Metadata) -> bool {
-    false
+fn mode_of(_meta: &Metadata) -> Option<u32> {
+    None
 }
 
 #[cfg(test)]

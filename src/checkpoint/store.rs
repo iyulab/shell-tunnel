@@ -39,11 +39,12 @@ pub(super) struct Stamp {
     pub size: u64,
     /// Seconds and nanoseconds since the Unix epoch.
     pub modified: (i64, u32),
-    /// Unix: when the inode last changed. Unlike the modification time, a
-    /// program cannot set it back.
+    /// When anything about the file last changed, in the same terms. Unlike
+    /// the modification time, a program cannot casually set it back. Absent
+    /// where the filesystem does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<(i64, i64)>,
-    /// Unix: the inode number.
+    /// The number the filesystem knows the file by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<u64>,
 }
@@ -54,11 +55,16 @@ pub(super) struct Stamp {
 pub(super) enum Entry {
     Dir {
         path: String,
+        /// Unix: who may do what, without the set-id and sticky bits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
     File {
         path: String,
         stamp: Stamp,
-        executable: bool,
+        /// As for a directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
         /// The content, in order. One object today; a list so that a file can
         /// be stored in pieces without changing the layout.
         objects: Vec<String>,
@@ -66,15 +72,25 @@ pub(super) enum Entry {
     Link {
         path: String,
         target: String,
-        /// Windows tells links to directories apart from links to files.
-        directory: bool,
+        kind: LinkKind,
     },
+}
+
+/// What kind of link. Only Windows tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LinkKind {
+    Symlink,
+    /// Windows: a symbolic link to a directory.
+    DirectorySymlink,
+    /// Windows: a junction, which needs no privilege to make.
+    Junction,
 }
 
 impl Entry {
     pub(super) fn path(&self) -> &str {
         match self {
-            Entry::Dir { path } | Entry::File { path, .. } | Entry::Link { path, .. } => path,
+            Entry::Dir { path, .. } | Entry::File { path, .. } | Entry::Link { path, .. } => path,
         }
     }
 

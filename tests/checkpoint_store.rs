@@ -99,6 +99,16 @@ fn ready(checkpoints: &Checkpoints) -> Summary {
     summary
 }
 
+/// What the store recorded about each path of a checkpoint.
+fn entry(fx: &Fixture, summary: &Summary, path: &str) -> serde_json::Value {
+    let record = fx.store().join("checkpoints").join(&summary.id);
+    let text = fs::read_to_string(record.with_extension("json")).expect("record");
+    let record: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let entries = record["entries"].as_array().expect("entries");
+    let found = entries.iter().find(|entry| entry["path"] == path);
+    found.unwrap_or_else(|| panic!("{path} in {text}")).clone()
+}
+
 fn ids(checkpoints: &Checkpoints) -> Vec<String> {
     checkpoints.list().into_iter().map(|s| s.id).collect()
 }
@@ -501,6 +511,44 @@ fn a_same_size_rewrite_that_keeps_a_recent_mtime_is_still_seen() {
     assert_eq!(fx.objects(), digests(&[b"before", b"after!"]));
 }
 
+/// An old modification time is no proof: a program can set it back. What it
+/// cannot set back is when the file last changed.
+#[test]
+fn a_same_size_rewrite_that_puts_an_old_mtime_back_is_still_seen() {
+    let fx = Fixture::new();
+    let checkpoints = fx.open(5, ROOMY);
+    let old = SystemTime::now() - Duration::from_secs(3_600);
+    let put = |content: &[u8]| {
+        fx.write("a", content);
+        let file = fs::File::options().write(true).open(fx.root().join("a"));
+        file.expect("open").set_modified(old).expect("set mtime");
+    };
+    put(b"before");
+    ready(&checkpoints);
+    put(b"after!");
+
+    ready(&checkpoints);
+
+    assert_eq!(fx.objects(), digests(&[b"before", b"after!"]));
+}
+
+/// Reading a file, which every checkpoint does, must not make it look changed:
+/// it would be read again each time, or never hold still long enough to save.
+#[test]
+fn reading_a_file_does_not_change_what_is_recorded_of_it() {
+    let fx = Fixture::new();
+    fx.write("a", b"content");
+    let checkpoints = fx.open(5, ROOMY);
+    let first = entry(&fx, &ready(&checkpoints), "a");
+    fs::read(fx.root().join("a")).expect("read");
+
+    let second = entry(&fx, &ready(&checkpoints), "a");
+
+    assert_eq!(first["stamp"], second["stamp"]);
+    assert!(first["stamp"]["changed"].is_array(), "{first}");
+    assert!(first["stamp"]["file"].is_u64(), "{first}");
+}
+
 #[test]
 fn a_summary_names_no_content_hash() {
     let fx = Fixture::new();
@@ -585,6 +633,9 @@ fn a_junction_is_recorded_and_never_followed() {
 
     assert_eq!(summary.files, 0, "{summary:?}");
     assert!(fx.objects().is_empty());
+    // Not recorded as a symbolic link: making one of those takes a privilege
+    // the server may not have.
+    assert_eq!(entry(&fx, &summary, "junction")["kind"], "junction");
 }
 
 fn refused(settings: Settings) -> OpenError {
@@ -795,6 +846,27 @@ mod unix {
         assert_eq!(summary.files, 0);
         assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
         assert!(fx.objects().is_empty());
+    }
+
+    /// Brought back with default permissions, a private file would become
+    /// readable by everyone.
+    #[test]
+    fn who_may_read_a_file_or_a_directory_is_recorded() {
+        let fx = Fixture::new();
+        fx.write("private/key", b"key");
+        let set = |name: &str, mode| {
+            fs::set_permissions(fx.root().join(name), fs::Permissions::from_mode(mode))
+                .expect("chmod");
+        };
+        set("private/key", 0o4710);
+        set("private", 0o700);
+        let checkpoints = fx.open(5, ROOMY);
+
+        let summary = ready(&checkpoints);
+
+        assert_eq!(entry(&fx, &summary, "private")["mode"], 0o700);
+        // Not the set-user-id bit.
+        assert_eq!(entry(&fx, &summary, "private/key")["mode"], 0o710);
     }
 
     #[test]

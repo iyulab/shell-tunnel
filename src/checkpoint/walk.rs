@@ -3,12 +3,14 @@
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
+use super::store::LinkKind;
 use super::{beneath, SkipReason, Skipped};
 
 /// Something to be recorded.
 pub(super) enum Found {
     Dir {
         path: String,
+        meta: Metadata,
     },
     File {
         path: String,
@@ -18,7 +20,7 @@ pub(super) enum Found {
     Link {
         path: String,
         target: String,
-        directory: bool,
+        kind: LinkKind,
     },
 }
 
@@ -94,7 +96,7 @@ where
                             Found::Link {
                                 path,
                                 target: target.to_string(),
-                                directory: is_directory_link(&meta),
+                                kind: link_kind(&location, &meta),
                             },
                             skipped,
                         )?,
@@ -107,7 +109,11 @@ where
                     skip(path, SkipReason::UploadStaging);
                     continue;
                 }
-                visit(Found::Dir { path: path.clone() }, skipped)?;
+                let found = Found::Dir {
+                    path: path.clone(),
+                    meta,
+                };
+                visit(found, skipped)?;
                 below.push((location, path));
             } else if kind.is_file() {
                 visit(
@@ -128,13 +134,19 @@ where
 }
 
 #[cfg(windows)]
-fn is_directory_link(meta: &Metadata) -> bool {
+fn link_kind(location: &Path, meta: &Metadata) -> LinkKind {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-    meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+    if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        LinkKind::Symlink
+    } else if beneath::is_junction(location) {
+        LinkKind::Junction
+    } else {
+        LinkKind::DirectorySymlink
+    }
 }
 
 #[cfg(not(windows))]
-fn is_directory_link(_meta: &Metadata) -> bool {
-    false
+fn link_kind(_location: &Path, _meta: &Metadata) -> LinkKind {
+    LinkKind::Symlink
 }

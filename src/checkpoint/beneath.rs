@@ -26,6 +26,30 @@ pub(super) fn is_inside(root: &Path, directory: &Path) -> bool {
     imp::is_inside(root, directory)
 }
 
+/// When a file last changed, as seconds and nanoseconds since the Unix epoch,
+/// and the number the filesystem knows it by.
+#[cfg(windows)]
+pub(super) type Identity = (Option<(i64, i64)>, Option<u64>);
+
+/// What tells the file at `location` apart from its earlier self, beyond its
+/// size and modification time. Nothing when it cannot be asked.
+#[cfg(windows)]
+pub(super) fn identity_at(location: &Path) -> Identity {
+    imp::open_to_ask(location).map_or((None, None), |file| imp::identity(&file))
+}
+
+/// The same, of a file already open.
+#[cfg(windows)]
+pub(super) fn identity(file: &File) -> Identity {
+    imp::identity(file)
+}
+
+/// Whether the link at `location` is a junction and not a symbolic link.
+#[cfg(windows)]
+pub(super) fn is_junction(location: &Path) -> bool {
+    imp::open_to_ask(location).is_ok_and(|link| imp::is_junction(&link))
+}
+
 #[cfg(unix)]
 mod imp {
     use std::ffi::CString;
@@ -96,9 +120,64 @@ mod imp {
     use std::path::{Path, PathBuf};
 
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        SECURITY_IDENTIFICATION,
+        FileAttributeTagInfo, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, SECURITY_IDENTIFICATION,
     };
+
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    /// Open what is at `location` itself, link or not, only to ask about it.
+    pub(super) fn open_to_ask(location: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(location)
+    }
+
+    pub(super) fn identity(file: &File) -> super::Identity {
+        // 100 ns steps between 1601, where Windows counts from, and 1970.
+        const TO_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+        // Zero is how a filesystem that keeps no such time answers.
+        let changed = ask::<FILE_BASIC_INFO>(file, FileBasicInfo)
+            .map(|info| info.ChangeTime)
+            .filter(|at| *at != 0)
+            .map(|at| {
+                let at = at - TO_UNIX_EPOCH;
+                (at.div_euclid(10_000_000), at.rem_euclid(10_000_000) * 100)
+            });
+        let number = ask::<FILE_ID_INFO>(file, FileIdInfo).map(|info| {
+            let id = info.FileId.Identifier;
+            let (low, high) = id.split_at(8);
+            // NTFS leaves the upper half zero; where it is used, both count.
+            let half = |bytes: &[u8]| bytes.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b));
+            half(low) ^ half(high).rotate_left(32)
+        });
+        (changed, number)
+    }
+
+    pub(super) fn is_junction(link: &File) -> bool {
+        ask::<FILE_ATTRIBUTE_TAG_INFO>(link, FileAttributeTagInfo)
+            .is_some_and(|info| info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+    }
+
+    /// One of the plain structures `GetFileInformationByHandleEx` fills. `T`
+    /// has to be the one `class` stands for.
+    fn ask<T: Copy + Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
+        let mut info = T::default();
+        // SAFETY: the handle is open, and the buffer is a `T` of the size said.
+        let answered = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                class,
+                std::ptr::addr_of_mut!(info).cast(),
+                std::mem::size_of::<T>() as u32,
+            )
+        };
+        (answered != 0).then_some(info)
+    }
 
     /// `Ok(None)` when what was opened is somewhere other than `location`: the
     /// handle is asked where it ended up, so nothing can change in between.
