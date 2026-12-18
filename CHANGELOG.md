@@ -18,6 +18,14 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 - **Library (breaking).** `ExecutionResult::text_output` is the decoded output without the same
   removal. `OutputSanitizer` is unchanged and does it on request.
 
+### Fixed
+
+- **`--log-level trace` no longer writes credentials.** The WebSocket library logs each message
+  whole at that level. A relay's log held the enrolment token of every device that attached, and a
+  device's log held the key of every request that reached it through a relay. Those lines are now
+  left out whatever the filter says. Treat a log written at `trace` by an earlier version, and
+  anywhere it was sent, as holding those credentials.
+
 ## 0.35.0 — 2026-12-09
 
 ### Added

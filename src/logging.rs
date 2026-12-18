@@ -30,7 +30,10 @@
 //! process writing to a real pipe can tell the two apart — no unit test in
 //! this module can.
 
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing::{Level, Metadata};
+use tracing_subscriber::{
+    filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter,
+};
 
 /// Initialize the logging system with an explicit filter.
 ///
@@ -69,6 +72,15 @@ pub fn try_init() -> Result<(), tracing_subscriber::util::TryInitError> {
     install(EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter()))
 }
 
+/// Leave out what the WebSocket library writes at `trace`, whatever the filter.
+///
+/// It writes every message whole there. A device's first message to a relay is
+/// its enrolment token, and the ones after it carry callers' requests with
+/// their keys. Its other levels say what happened without the content.
+fn carries_no_message_bodies(metadata: &Metadata<'_>) -> bool {
+    *metadata.level() != Level::TRACE || !metadata.target().starts_with("tungstenite")
+}
+
 fn default_filter() -> EnvFilter {
     EnvFilter::new("shell_tunnel=info")
 }
@@ -80,6 +92,7 @@ fn default_filter() -> EnvFilter {
 fn install(filter: EnvFilter) -> Result<(), tracing_subscriber::util::TryInitError> {
     tracing_subscriber::registry()
         .with(filter)
+        .with(filter_fn(carries_no_message_bodies))
         .with(
             tracing_subscriber::fmt::layer()
                 .compact()
