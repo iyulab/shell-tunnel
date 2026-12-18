@@ -236,6 +236,15 @@ Three things differ from a console run:
   process that crashed, and a device that stopped on an error stays stopped. The one
   ending it does not restart either way is the replaced device (exit status 3, above).
 
+**Keep the log.** systemd's journal takes stderr; a Windows service and a scheduled
+task throw it away. Add `--log-file C:\ProgramData\shell-tunnel\server.log` (since
+0.36.0) and the same lines go to that file too, for a gateway, a relay and `connect`
+alike. It rotates to `server.log.1` at 64 MiB, keeping one generation; `--log-max-bytes`
+changes the size and `0` never rotates. A file that cannot be opened ends startup. So does
+one inside `--fs-root`, or the audit trail's own file. The banner, a refusal to start and
+a crash message are not log lines: they go to the console streams only, so when a
+service does not stay up, run the same command line in a console to read why.
+
 The banner — the device's URL and any generated key — goes nowhere under a service,
 since there is no console. Set `-k` rather than relying on a generated key, and read
 the device's URL from `/relay/v1/devices` on the relay ([Finding attached
@@ -1609,7 +1618,8 @@ shell-tunnel --tunnel --preset operator --audit-log /var/log/shell-tunnel.jsonl
 Logs go to stderr and this banner-style output to stdout, so
 `shell-tunnel --tunnel | grep "Public URL"` works. Log lines carry no ANSI
 escapes: colour is off unconditionally rather than detected, so nothing depends
-on where the stream ends up.
+on where the stream ends up. `--log-file` writes the same lines to a file as well
+([§2](#2-running-it)).
 
 Read it with `tail -f` or `jq`; entries are appended and never rewritten, and
 each is flushed as it happens so a crash does not take the last ones with it.
@@ -2299,6 +2309,8 @@ is involved to spend anything further.
 | `-c, --config <FILE>` | JSON config file | - |
 | `-k, --api-key <KEY>` | Key callers present to run commands here. **Adds to** a config file's keys rather than replacing them (§7) — unlike `--capabilities`/`--preset`, which replace | - |
 | `-l, --log-level <LVL>` | error / warn / info / debug / trace | `info` |
+| `--log-file <FILE>` | Also write the log to this file ([§2](#2-running-it)) | stderr only |
+| `--log-max-bytes <N>` | Rotate the log file past this size (keeps one generation); `0` never rotates. Needs `--log-file` | `67108864` (64 MiB) |
 | `--no-auth` | Disable authentication | `false` |
 | `--require-auth` | Enable auth, generating a key if none given and printing it on stdout | `false` |
 | `--capabilities <C>` | Scope issued tokens, e.g. `exec,session.read` | full-control; `operator` when reachable |
@@ -2447,6 +2459,7 @@ startup rather than serving local-only.
 | `tunnel error: \`cloudflared\` is not installed` | not on `PATH` | install it, or use `--tunnel-command` |
 | `did not publish a public URL within 30s` | tunnel client never printed one | check its own output at `-l debug` |
 | `Tunnel closed: the public URL is no longer reachable` | tunnel client died; server exited with it | restart (a new URL is allocated) |
+| `--log-file … cannot be used: …` | the file cannot be opened, resolves inside `--fs-root`, or is the audit trail | name a file in an existing directory outside the jail |
 | `--no-auth cannot be combined with a publicly reachable server` | a tunnel, a relay, or a non-loopback bind | drop `--no-auth`, or bind loopback |
 | `503 this device is restarting to finish an update; retry shortly` with `Retry-After: 30` | a device following its relay's version was idle and is swapping its binary ([§2](#following-the-relays-version)); `/health` still answers | retry after the header's delay — nothing was run |
 | `Configuration error: --follow-relay-updates …` (exit 1) | an update could not be applied by this start: no `--relay`, a build without self-update, a generated API key, an executable directory it cannot write, or a Windows service without a restart policy | the line after it names the fix |

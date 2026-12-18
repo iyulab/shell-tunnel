@@ -118,6 +118,11 @@ pub struct Args {
     pub cors_allow_any: bool,
     /// Log level (error, warn, info, debug, trace).
     pub log_level: Option<String>,
+    /// Also write the log to this file.
+    pub log_file: Option<PathBuf>,
+    /// Rotation limit for the log file exactly as the operator wrote it; use
+    /// [`Args::log_rotation_limit`].
+    pub log_max_bytes_raw: Option<u64>,
     /// Show version and exit.
     pub version: bool,
     /// Show help and exit.
@@ -170,6 +175,8 @@ impl Default for Args {
             kill_orphans: false,
             cors_allow_any: false,
             log_level: None,
+            log_file: None,
+            log_max_bytes_raw: None,
             version: false,
             help: false,
             check_update: false,
@@ -196,11 +203,20 @@ impl Args {
     /// nothing. It is also the escape hatch for an operator who had the old
     /// unbounded behaviour and wants it back.
     pub fn audit_rotation_limit(&self) -> Option<u64> {
-        match self.audit_max_bytes_raw {
-            None => Some(crate::audit::DEFAULT_MAX_BYTES),
-            Some(0) => None,
-            Some(n) => Some(n),
-        }
+        rotation_limit(self.audit_max_bytes_raw)
+    }
+
+    /// The log file's rotation limit, read the same way from `--log-max-bytes`.
+    pub fn log_rotation_limit(&self) -> Option<u64> {
+        rotation_limit(self.log_max_bytes_raw)
+    }
+}
+
+fn rotation_limit(raw: Option<u64>) -> Option<u64> {
+    match raw {
+        None => Some(crate::audit::DEFAULT_MAX_BYTES),
+        Some(0) => None,
+        Some(n) => Some(n),
     }
 }
 
@@ -407,6 +423,17 @@ where
             Short('l') | Long("log-level") => {
                 result.log_level = Some(parser.value()?.parse()?);
             }
+            Long("log-file") => {
+                result.log_file = Some(parser.value()?.parse()?);
+            }
+            Long("log-max-bytes") => {
+                let value: String = parser.value()?.parse()?;
+                result.log_max_bytes_raw = Some(
+                    value
+                        .parse()
+                        .map_err(|_| ArgsError::InvalidValue("log-max-bytes", value))?,
+                );
+            }
             #[cfg(feature = "self-update")]
             Long("check-update") => {
                 result.check_update = true;
@@ -450,6 +477,10 @@ where
             "--enroll-token",
             "--enroll-token-file",
         ));
+    }
+
+    if result.log_max_bytes_raw.is_some() && result.log_file.is_none() {
+        return Err(ArgsError::Requires("--log-max-bytes", "--log-file"));
     }
 
     // A certificate without its key (or the reverse) cannot serve anything, and
@@ -547,6 +578,10 @@ OPTIONS:
                             any keys a config file lists rather than replacing
                             them; edit the file to retire a key
     -l, --log-level <LVL>   Log level (error, warn, info, debug, trace)
+        --log-file <FILE>   Also write the log to this file. For a service or a
+                            scheduled task, where nothing keeps stderr
+        --log-max-bytes <N> Rotate the log file past this size, keeping one
+                            generation; 0 never rotates [default: 67108864]
         --no-auth           Disable authentication (refused when reachable)
         --require-auth      Require auth, auto-generating an API key if none given
                             and printing it on stdout (never in the log, which a
@@ -739,6 +774,8 @@ pub enum ArgsError {
     /// A flag or variable named a source that could not be used: its name,
     /// then what went wrong.
     Unreadable(&'static str, String),
+    /// The first flag does nothing without the second.
+    Requires(&'static str, &'static str),
 }
 
 impl std::fmt::Display for ArgsError {
@@ -758,6 +795,7 @@ impl std::fmt::Display for ArgsError {
                 write!(f, "{} and {} cannot be used together", a, b)
             }
             Self::Unreadable(name, why) => write!(f, "cannot read {name}: {why}"),
+            Self::Requires(flag, needed) => write!(f, "{flag} needs {needed}"),
         }
     }
 }
@@ -1031,6 +1069,34 @@ mod tests {
 
         let result = parse_args_from(args(&["--version"])).unwrap();
         assert!(result.version);
+    }
+
+    #[test]
+    fn the_log_file_limit_needs_a_log_file_and_zero_means_never() {
+        let parse = |args: &[&str]| {
+            parse_args_from(
+                std::iter::once("shell-tunnel")
+                    .chain(args.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        assert!(matches!(
+            parse(&["--log-max-bytes", "5"]),
+            Err(ArgsError::Requires("--log-max-bytes", "--log-file"))
+        ));
+        let limit = |args: &[&str]| parse(args).unwrap().log_rotation_limit();
+        assert_eq!(
+            limit(&["--log-file", "x.log"]),
+            Some(crate::audit::DEFAULT_MAX_BYTES)
+        );
+        assert_eq!(
+            limit(&["--log-file", "x.log", "--log-max-bytes", "0"]),
+            None
+        );
+        assert_eq!(
+            limit(&["--log-file", "x.log", "--log-max-bytes", "5"]),
+            Some(5)
+        );
     }
 
     #[test]

@@ -322,7 +322,7 @@ async fn async_main(args: Args) -> shell_tunnel::Result<()> {
             // / connect's idle-shutdown watchdog would be silently dropped —
             // no subscriber installed, nothing panics, nothing prints —
             // unless this dispatch installs one itself first.
-            logging::init(args.log_level.as_deref().unwrap_or("info"));
+            start_logging(&args, args.log_level.as_deref().unwrap_or("info"));
 
             let config = shell_tunnel::relay::client::RelayClientConfig {
                 relay_url,
@@ -456,7 +456,7 @@ async fn async_main(args: Args) -> shell_tunnel::Result<()> {
     }
 
     // Initialize logging with configured level
-    logging::init(config.log_filter());
+    start_logging(&args, config.log_filter());
 
     info!("shell-tunnel v{}", env!("CARGO_PKG_VERSION"));
 
@@ -1074,7 +1074,7 @@ async fn run_relay(args: &Args) -> shell_tunnel::Result<()> {
         eprintln!("Rebuild with `--features tls`, or put a reverse proxy in front.");
         std::process::exit(1);
     }
-    logging::init(args.log_level.as_deref().unwrap_or("info"));
+    start_logging(args, args.log_level.as_deref().unwrap_or("info"));
 
     // The gateway path says this through `PublicExposure`, whose comment gives
     // the reason: a defence the consumer explicitly turned off is not something
@@ -2148,6 +2148,71 @@ fn certificate_banner(
         lines.push("             Every device pinning the old fingerprint then has to be given the new one.".to_string());
     }
     lines
+}
+
+/// Start logging as the flags ask, or end the run saying why it cannot.
+///
+/// A log file that was asked for and cannot be used ends startup: going on
+/// without it loses the log exactly where nobody reads stderr, which is what
+/// the flag is for.
+fn start_logging(args: &Args, filter: &str) {
+    let Some(path) = args.log_file.as_deref() else {
+        return logging::init(filter);
+    };
+    if let Err(why) = check_log_file(
+        path,
+        args.audit_log
+            .as_deref()
+            .unwrap_or(Path::new(DEFAULT_AUDIT_LOG)),
+        args.fs_root.as_deref(),
+    ) {
+        eprintln!("--log-file {} cannot be used: {why}", path.display());
+        std::process::exit(2);
+    }
+    if let Err(e) = logging::init_with_file(filter, path, args.log_rotation_limit()) {
+        eprintln!("--log-file {} cannot be used: {e}", path.display());
+        eprintln!("The parent directory must exist and be writable.");
+        std::process::exit(1);
+    }
+}
+
+/// Refuse a log file the file API could change, or one that is the audit trail.
+///
+/// Checked before either file is opened, so a refused start writes to neither.
+/// `audit_log` is the default trail's path when none was named: a reachable
+/// server writes one there without being asked.
+fn check_log_file(log_file: &Path, audit_log: &Path, fs_root: Option<&Path>) -> Result<(), String> {
+    let log = location(log_file).map_err(|e| e.to_string())?;
+    if location(audit_log).is_ok_and(|audit| audit == log) {
+        return Err("it is the audit trail, which is one JSON object per line".to_string());
+    }
+    if let Some(root) = fs_root {
+        let root = root
+            .canonicalize()
+            .map_err(|e| format!("it cannot be checked against --fs-root: {e}"))?;
+        if log.starts_with(&root) {
+            return Err(format!(
+                "it resolves inside --fs-root {}, where an fs.write token could delete or overwrite it",
+                root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where a file is, or will be once it is created.
+fn location(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(existing) = path.canonicalize() {
+        return Ok(existing);
+    }
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path names no file")
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Ok(parent.canonicalize()?.join(name))
 }
 
 /// Whether `audit_log`'s canonical location sits under `fs_root`.

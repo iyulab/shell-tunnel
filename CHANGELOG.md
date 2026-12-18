@@ -5,6 +5,14 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 
 ## 0.36.0 — unreleased
 
+### Added
+
+- **`--log-file <FILE>` keeps the log where nothing keeps stderr.** A Windows service and a
+  scheduled task discard it, and with it every line that says why a device or a relay
+  misbehaved. The file gets the same lines as stderr, for a gateway, a relay and `connect`, and
+  rotates to `<FILE>.1` at 64 MiB (`--log-max-bytes`; `0` never rotates). A file that cannot be
+  opened, that sits inside `--fs-root`, or that is the audit trail ends startup.
+
 ### Changed
 
 - **`execute` returns the control characters a command wrote (breaking).** `output`, `stdout` and
@@ -17,6 +25,11 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 
 - **Library (breaking).** `ExecutionResult::text_output` is the decoded output without the same
   removal. `OutputSanitizer` is unchanged and does it on request.
+
+- **Library (breaking).** `audit::AuditSink::File` holds one private value instead of `path`,
+  `max_bytes` and `state`, and `audit::FileState` is gone; build one with `AuditSink::file` or
+  `file_with_limit`. `cli::Args` has new fields, `log_file` and `log_max_bytes_raw`, and
+  `cli::ArgsError` a new variant, `Requires`.
 
 ### Fixed
 

@@ -30,6 +30,11 @@
 //! process writing to a real pipe can tell the two apart — no unit test in
 //! this module can.
 
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::rotating::RotatingFile;
 use tracing::{Level, Metadata};
 use tracing_subscriber::{
     filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter,
@@ -58,8 +63,70 @@ use tracing_subscriber::{
 /// Panics if called more than once, or if another tracing subscriber
 /// has already been set.
 pub fn init(filter: &str) {
-    install(EnvFilter::try_new(filter).unwrap_or_else(|_| default_filter()))
+    install(parse_filter(filter), None)
         .expect("logging is initialized once, before any other subscriber is set");
+}
+
+/// As [`init`], writing every line to the file at `path` as well as to stderr.
+///
+/// The file moves to `<path>.1` once it passes `max_bytes`; `None` never
+/// rotates. `Err` is a file that cannot be opened, and nothing is initialized
+/// then.
+///
+/// # Panics
+///
+/// As [`init`].
+pub fn init_with_file(filter: &str, path: &Path, max_bytes: Option<u64>) -> io::Result<()> {
+    let file = RotatingFile::open(path, max_bytes)?;
+    install(parse_filter(filter), Some(LogFile::new(file)))
+        .expect("logging is initialized once, before any other subscriber is set");
+    Ok(())
+}
+
+/// The log file as the subscriber writes to it: one `write` per record.
+#[derive(Clone)]
+struct LogFile(Arc<Mutex<LogFileState>>);
+
+struct LogFileState {
+    file: RotatingFile,
+    /// Whether the last write failed, so a full disk is said once and not once
+    /// per record.
+    failing: bool,
+}
+
+impl LogFile {
+    fn new(file: RotatingFile) -> Self {
+        Self(Arc::new(Mutex::new(LogFileState {
+            file,
+            failing: false,
+        })))
+    }
+}
+
+impl Write for LogFile {
+    /// Always reports the record as taken. A log that cannot be written must
+    /// not take the server down, and the subscriber could only `eprintln!` the
+    /// error, which panics once stderr is closed.
+    fn write(&mut self, record: &[u8]) -> io::Result<usize> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut problem = None;
+        let written = state
+            .file
+            .append(record, |_, e| problem = Some(("rotate", e)));
+        if let Err(e) = written {
+            problem = Some(("write", e));
+        }
+        if let (Some((what, e)), false) = (&problem, state.failing) {
+            let path = state.file.path().display();
+            let _ = writeln!(io::stderr(), "cannot {what} the log file {path}: {e}");
+        }
+        state.failing = problem.is_some();
+        Ok(record.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Try to initialize the logging system from the environment.
@@ -69,7 +136,14 @@ pub fn init(filter: &str) {
 /// entry point for a program embedding the library, which owns its own
 /// environment; the binary uses [`init`].
 pub fn try_init() -> Result<(), tracing_subscriber::util::TryInitError> {
-    install(EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter()))
+    install(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter()),
+        None,
+    )
+}
+
+fn parse_filter(filter: &str) -> EnvFilter {
+    EnvFilter::try_new(filter).unwrap_or_else(|_| default_filter())
 }
 
 /// Leave out what the WebSocket library writes at `trace`, whatever the filter.
@@ -89,7 +163,10 @@ fn default_filter() -> EnvFilter {
 /// build the same layer separately, and a change to it had to be made twice —
 /// the `with_ansi(false)` below is there because that is exactly what happened
 /// once already.
-fn install(filter: EnvFilter) -> Result<(), tracing_subscriber::util::TryInitError> {
+fn install(
+    filter: EnvFilter,
+    file: Option<LogFile>,
+) -> Result<(), tracing_subscriber::util::TryInitError> {
     tracing_subscriber::registry()
         .with(filter)
         .with(filter_fn(carries_no_message_bodies))
@@ -97,8 +174,14 @@ fn install(filter: EnvFilter) -> Result<(), tracing_subscriber::util::TryInitErr
             tracing_subscriber::fmt::layer()
                 .compact()
                 .with_ansi(false)
-                .with_writer(std::io::stderr),
+                .with_writer(io::stderr),
         )
+        .with(file.map(|file| {
+            tracing_subscriber::fmt::layer()
+                .compact()
+                .with_ansi(false)
+                .with_writer(move || file.clone())
+        }))
         .try_init()
 }
 
@@ -122,6 +205,22 @@ mod tests {
             try_init().is_err(),
             "a subscriber is set by now, so initializing again must report failure"
         );
+    }
+
+    /// A record is never split between the file and the one it was moved to,
+    /// and only one earlier file is kept.
+    #[test]
+    fn the_log_file_rotates_between_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let mut log = LogFile::new(RotatingFile::open(&path, Some(25)).unwrap());
+        for n in 0..7 {
+            log.write_all(format!("record {n}\n").as_bytes()).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("server.log"), "record 6\n");
+        assert_eq!(read("server.log.1"), "record 4\nrecord 5\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
