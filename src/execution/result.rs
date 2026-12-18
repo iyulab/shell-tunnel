@@ -5,9 +5,11 @@ use std::time::Duration;
 /// Result of command execution.
 #[derive(Debug, Clone)]
 pub struct ExecutionResult {
-    /// Raw output from the terminal.
+    /// The bytes the command wrote, as far as the cap kept them.
     pub raw_output: Vec<u8>,
-    /// Sanitized text output (ANSI codes stripped).
+    /// `raw_output` as text (see [`crate::output::decode_output`]), control
+    /// characters and escape sequences included. For a display, strip them with
+    /// [`crate::output::OutputSanitizer`].
     pub text_output: String,
     /// Exit code (if command completed).
     pub exit_code: Option<i32>,

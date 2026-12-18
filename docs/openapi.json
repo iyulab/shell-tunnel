@@ -2963,7 +2963,7 @@
         "properties": {
           "output": {
             "type": "string",
-            "description": "Command output: stdout and stderr together, in the order the server read them."
+            "description": "Command output: stdout and stderr together, in the order the server read them. Control characters and escape sequences are kept since 0.36.0; earlier versions removed all but tab, CR and LF."
           },
           "stdout": {
             "type": "string",

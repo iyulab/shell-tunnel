@@ -3,6 +3,21 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## 0.36.0 — unreleased
+
+### Changed
+
+- **`execute` returns the control characters a command wrote (breaking).** `output`, `stdout` and
+  `stderr` had every control character except tab, CR and LF removed, escape sequences with them,
+  and nothing in the response said so: a NUL-separated list (`git ls-files -z`, `find -print0`)
+  came back as one joined entry. The same command read through a background process or a WebSocket
+  was never changed, and now `execute`, a session's `execute` and a named action agree with them.
+  A command that writes colour into a pipe now has its escape sequences in the response; strip them
+  before showing the text to a person. Bytes that are not text are still decoded, as before.
+
+- **Library (breaking).** `ExecutionResult::text_output` is the decoded output without the same
+  removal. `OutputSanitizer` is unchanged and does it on request.
+
 ## 0.35.0 — 2026-12-09
 
 ### Added

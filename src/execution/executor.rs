@@ -11,7 +11,7 @@ use super::command::Invocation;
 use super::pipe::{PipeDrain, PipeFeed};
 use super::result::{ExecutionResult, OutputChunk, OutputSource};
 use crate::error::ShellTunnelError;
-use crate::output::{decode_output, OutputSanitizer};
+use crate::output::decode_output;
 use crate::process::{direct_command, shell_command, KillGroup};
 use crate::session::{BusySession, SessionStore};
 use crate::Result;
@@ -352,11 +352,10 @@ fn run_command_streaming(
         stdout,
         stderr,
     } = kept;
-    // Decoded before the escape sequences are stripped: the stripper reads UTF-8
-    // and would turn a legacy code page's bytes into replacement characters
-    // itself, whatever is done to the result afterwards.
+    // Decoded and nothing else. Control characters are the command's output too:
+    // a NUL separates entries, and removing it joins them without an error.
     let decoded = decode_output(&raw_output);
-    let text = OutputSanitizer::strip_ansi(decoded.text.as_bytes());
+    let text = decoded.text;
     let truncated = total_bytes > raw_output.len() as u64;
 
     if timed_out {

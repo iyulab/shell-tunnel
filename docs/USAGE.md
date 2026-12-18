@@ -565,6 +565,13 @@ that are not UTF-8 arrive as U+FFFD there, as they always did. A WebSocket consu
 the same text per chunk, with a character the pipe happened to split held until its
 other half arrives.
 
+**Control characters are kept** (since 0.36.0): a NUL, an escape sequence or a backspace
+the command wrote is in `output`, `stdout` and `stderr`, JSON-escaped (`\u0000`,
+`\u001b`), so `git ls-files -z` or `find -print0` can be split on the NUL. Nothing is
+removed for display; a caller that shows the text to a person strips what it does not
+want. Earlier versions removed every control character except tab, CR and LF from these
+three fields, while a background process and a WebSocket returned them.
+
 The cap applies to the collected result, not to the stream. A WebSocket consumer
 **that keeps reading** receives every chunk regardless of the cap; one that stops
 reading while its command runs on can miss chunks produced after that command's

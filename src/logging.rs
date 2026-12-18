@@ -22,9 +22,8 @@
 //! surface an operator actually reads, the startup banner, is `println!` on
 //! stdout and was never coloured.
 //!
-//! This also holds the program's own logs to the rule its command output
-//! already follows: piped output is escape-free, because that is what makes it
-//! usable as structured data.
+//! This is a rule about what this program writes, not about what it carries: a
+//! command's own output is returned with whatever escapes the command wrote.
 //!
 //! `tests/main_startup_e2e.rs::the_log_stream_carries_no_ansi_escapes` is what
 //! keeps this true. A record's *text* is identical either way, so only a real

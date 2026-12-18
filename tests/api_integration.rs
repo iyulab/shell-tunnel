@@ -1546,3 +1546,67 @@ async fn latch_if_idle_latches_a_server_with_nothing_running() {
     assert!(latch_if_idle(&state));
     assert!(state.activity.is_latched());
 }
+
+// ============================================================================
+// Output text
+// ============================================================================
+
+/// What a command wrote is what the response carries, control characters
+/// included. They used to be stripped here and nowhere else: the same command
+/// read through a background process or a WebSocket kept them, so a
+/// NUL-separated list came back as one joined entry with no error.
+#[tokio::test]
+async fn execute_returns_the_control_characters_a_command_wrote() {
+    const WRITTEN: &str = concat!(
+        "a\0b\u{1e}c\u{1f}d\u{7}e\u{c}f\u{8}g\u{1b}h",
+        "\u{1b}[31mred\u{1b}[0m\u{1b}]0;title\u{7}\ti\r\nend",
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bytes"), WRITTEN).unwrap();
+    let print = if cfg!(windows) {
+        "type bytes"
+    } else {
+        "cat bytes"
+    };
+
+    let app = common::plain_app(AppState::new());
+    let created = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/api/v1/sessions",
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "{}", created.status());
+    let session = response_json(created).await["session_id"].as_u64().unwrap();
+
+    for uri in [
+        "/api/v1/execute".to_string(),
+        format!("/api/v1/sessions/{session}/execute"),
+    ] {
+        for (command, stream, other) in [
+            (print.to_string(), "stdout", "stderr"),
+            (format!("{print} 1>&2"), "stderr", "stdout"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(json_request(
+                    Method::POST,
+                    &uri,
+                    Some(json!({ "command": command, "working_dir": dir.path() })),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}: {command}");
+            let body = response_json(response).await;
+
+            assert_eq!(body[stream], WRITTEN, "{uri}: {command}");
+            assert_eq!(body["output"], WRITTEN, "{uri}: {command}");
+            assert_eq!(body[other], "", "{uri}: {command}");
+            assert_eq!(body["total_bytes"], WRITTEN.len(), "{uri}: {command}");
+        }
+    }
+}
