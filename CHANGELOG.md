@@ -3,16 +3,9 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
-## 0.36.0 — 2026-12-18
+## 0.37.0 — unreleased
 
 ### Added
-
-- **`--log-file <FILE>` keeps the log where nothing keeps stderr.** A Windows service and a
-  scheduled task discard it, and with it every line that says why a device or a relay
-  misbehaved. The file gets the same lines as stderr, for a gateway, a relay and `connect`, and
-  rotates to `<FILE>.1` at 64 MiB (`--log-max-bytes`; `0` never rotates). A file that cannot be
-  opened, that sits inside `--fs-root` or `--checkpoint-root`, or that is the audit trail ends
-  startup.
 
 - **Checkpoints of one folder — saving only; there is no restore yet.** `--checkpoint-root`,
   `--checkpoint-store`, `--checkpoint-keep` and `--checkpoint-max-bytes` (optionally
@@ -22,6 +15,23 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   the one a reachable server issues, can use it once the flags are given. `GET /api/v1` gains
   `checkpoints`: whether they are on for any token, and the folder, store and limits for a
   token holding `checkpoint`. `docs/USAGE.md` §3.5.
+
+### Changed
+
+- **`--log-file` inside `--checkpoint-root` ends startup**, as one inside `--fs-root` does.
+
+- **Library (breaking).** `AppState` has a new field, `checkpoints`, `AuditEvent` has
+  `checkpoint_id`, and the `api::handlers::api_info` handler takes the caller's capabilities.
+
+## 0.36.0 — 2026-12-18
+
+### Added
+
+- **`--log-file <FILE>` keeps the log where nothing keeps stderr.** A Windows service and a
+  scheduled task discard it, and with it every line that says why a device or a relay
+  misbehaved. The file gets the same lines as stderr, for a gateway, a relay and `connect`, and
+  rotates to `<FILE>.1` at 64 MiB (`--log-max-bytes`; `0` never rotates). A file that cannot be
+  opened, that sits inside `--fs-root`, or that is the audit trail ends startup.
 
 ### Changed
 
@@ -40,9 +50,6 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   `max_bytes` and `state`, and `audit::FileState` is gone; build one with `AuditSink::file` or
   `file_with_limit`. `cli::Args` has new fields, `log_file` and `log_max_bytes_raw`, and
   `cli::ArgsError` a new variant, `Requires`.
-
-- **Library (breaking).** `AppState` has a new field, `checkpoints`, `AuditEvent` has
-  `checkpoint_id`, and the `api::handlers::api_info` handler takes the caller's capabilities.
 
 ### Fixed
 

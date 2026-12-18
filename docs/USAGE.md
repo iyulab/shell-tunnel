@@ -1360,7 +1360,7 @@ so.
 
 ### 3.5 Checkpoints
 
-A checkpoint saves one folder's tree as it is now (since 0.36.0). The server owns the
+A checkpoint saves one folder's tree as it is now (since 0.37.0). The server owns the
 folder and the place it is saved to; a caller decides when.
 
 **This release saves, lists and removes checkpoints. It cannot bring a folder back to
@@ -1489,7 +1489,7 @@ Presets are a convenience, not a wire contract:
 
 | Preset | Capabilities |
 |---|---|
-| `operator` | `exec`, `session.read`, `session.manage`, `fs.read`, `fs.write`, `checkpoint` (since 0.36.0), `action:*` — not `expose:*` |
+| `operator` | `exec`, `session.read`, `session.manage`, `fs.read`, `fs.write`, `checkpoint` (since 0.37.0), `action:*` — not `expose:*` |
 | `file-write` | `fs.read`, `fs.write` — no `exec` |
 | `file-read` | `fs.read` — no `exec` |
 | `full-control` | `*` |

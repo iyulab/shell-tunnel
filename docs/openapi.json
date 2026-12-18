@@ -50,7 +50,7 @@
     },
     {
       "name": "Checkpoints",
-      "description": "Saving one folder's tree on request (since 0.36.0). No restore yet."
+      "description": "Saving one folder's tree on request (since 0.37.0). No restore yet."
     }
   ],
   "paths": {
@@ -2721,7 +2721,7 @@
         ],
         "summary": "Every checkpoint, newest first",
         "operationId": "checkpointList",
-        "description": "Required capability: `checkpoint`. Since 0.36.0.",
+        "description": "Required capability: `checkpoint`. Since 0.37.0.",
         "responses": {
           "200": {
             "description": "The checkpoints.",
@@ -2771,7 +2771,7 @@
         ],
         "summary": "Save the configured folder",
         "operationId": "checkpointCreate",
-        "description": "Starts saving the folder given with --checkpoint-root and answers at once; poll the checkpoint until its state leaves `creating`. There is no restore request yet.\n\nRequired capability: `checkpoint`. Since 0.36.0.",
+        "description": "Starts saving the folder given with --checkpoint-root and answers at once; poll the checkpoint until its state leaves `creating`. There is no restore request yet.\n\nRequired capability: `checkpoint`. Since 0.37.0.",
         "requestBody": {
           "required": false,
           "content": {
@@ -2879,7 +2879,7 @@
         ],
         "summary": "One checkpoint",
         "operationId": "checkpointGet",
-        "description": "Required capability: `checkpoint`. Since 0.36.0.",
+        "description": "Required capability: `checkpoint`. Since 0.37.0.",
         "responses": {
           "200": {
             "description": "The checkpoint.",
@@ -2938,7 +2938,7 @@
         ],
         "summary": "Remove a checkpoint",
         "operationId": "checkpointDelete",
-        "description": "Removes the checkpoint and the content only it used.\n\nRequired capability: `checkpoint`. Since 0.36.0.",
+        "description": "Removes the checkpoint and the content only it used.\n\nRequired capability: `checkpoint`. Since 0.37.0.",
         "responses": {
           "204": {
             "description": "Removed."
@@ -3080,7 +3080,7 @@
           },
           "checkpoints": {
             "type": "object",
-            "description": "Since 0.36.0, always present. `{\"enabled\": false}` without --checkpoint-root. With it, `root`, `store`, `limits` and `usage` are present only for a token holding `checkpoint` (or with authentication off); any other token is told `{\"enabled\": true}`.",
+            "description": "Since 0.37.0, always present. `{\"enabled\": false}` without --checkpoint-root. With it, `root`, `store`, `limits` and `usage` are present only for a token holding `checkpoint` (or with authentication off); any other token is told `{\"enabled\": true}`.",
             "required": [
               "enabled"
             ],
