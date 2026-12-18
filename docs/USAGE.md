@@ -241,7 +241,7 @@ task throw it away. Add `--log-file C:\ProgramData\shell-tunnel\server.log` (sin
 0.36.0) and the same lines go to that file too, for a gateway, a relay and `connect`
 alike. It rotates to `server.log.1` at 64 MiB, keeping one generation; `--log-max-bytes`
 changes the size and `0` never rotates. A file that cannot be opened ends startup. So does
-one inside `--fs-root`, or the audit trail's own file. The banner, a refusal to start and
+one inside `--fs-root` or `--checkpoint-root`, or the audit trail's own file. The banner, a refusal to start and
 a crash message are not log lines: they go to the console streams only, so when a
 service does not stay up, run the same command line in a console to read why.
 
@@ -2575,7 +2575,7 @@ startup rather than serving local-only.
 | `tunnel error: \`cloudflared\` is not installed` | not on `PATH` | install it, or use `--tunnel-command` |
 | `did not publish a public URL within 30s` | tunnel client never printed one | check its own output at `-l debug` |
 | `Tunnel closed: the public URL is no longer reachable` | tunnel client died; server exited with it | restart (a new URL is allocated) |
-| `--log-file … cannot be used: …` | the file cannot be opened, resolves inside `--fs-root`, or is the audit trail | name a file in an existing directory outside the jail |
+| `--log-file … cannot be used: …` | the file cannot be opened, resolves inside `--fs-root` or `--checkpoint-root`, or is the audit trail | name a file in an existing directory outside both |
 | `--no-auth cannot be combined with a publicly reachable server` | a tunnel, a relay, or a non-loopback bind | drop `--no-auth`, or bind loopback |
 | `503 this device is restarting to finish an update; retry shortly` with `Retry-After: 30` | a device following its relay's version was idle and is swapping its binary ([§2](#following-the-relays-version)); `/health` still answers | retry after the header's delay — nothing was run |
 | `Configuration error: --follow-relay-updates …` (exit 1) | an update could not be applied by this start: no `--relay`, a build without self-update, a generated API key, an executable directory it cannot write, or a Windows service without a restart policy | the line after it names the fix |

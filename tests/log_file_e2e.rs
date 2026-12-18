@@ -222,6 +222,21 @@ fn a_log_file_that_cannot_be_used_ends_startup() {
             "resolves inside --fs-root",
         ),
         (
+            vec![
+                "--log-file",
+                "jail/server.log",
+                "--checkpoint-root",
+                "jail",
+                "--checkpoint-store",
+                "store",
+                "--checkpoint-keep",
+                "2",
+                "--checkpoint-max-bytes",
+                "1000000",
+            ],
+            "is inside --checkpoint-root",
+        ),
+        (
             vec!["--log-file", "same", "--audit-log", "./same"],
             "it is the audit trail",
         ),

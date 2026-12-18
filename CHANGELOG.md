@@ -11,7 +11,8 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   scheduled task discard it, and with it every line that says why a device or a relay
   misbehaved. The file gets the same lines as stderr, for a gateway, a relay and `connect`, and
   rotates to `<FILE>.1` at 64 MiB (`--log-max-bytes`; `0` never rotates). A file that cannot be
-  opened, that sits inside `--fs-root`, or that is the audit trail ends startup.
+  opened, that sits inside `--fs-root` or `--checkpoint-root`, or that is the audit trail ends
+  startup.
 
 - **Checkpoints of one folder — saving only; there is no restore yet.** `--checkpoint-root`,
   `--checkpoint-store`, `--checkpoint-keep` and `--checkpoint-max-bytes` (optionally

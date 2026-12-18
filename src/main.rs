@@ -2185,6 +2185,7 @@ fn start_logging(args: &Args, filter: &str) {
             .as_deref()
             .unwrap_or(Path::new(DEFAULT_AUDIT_LOG)),
         args.fs_root.as_deref(),
+        args.checkpoint_root.as_deref(),
     ) {
         eprintln!("--log-file {} cannot be used: {why}", path.display());
         std::process::exit(2);
@@ -2201,7 +2202,12 @@ fn start_logging(args: &Args, filter: &str) {
 /// Checked before either file is opened, so a refused start writes to neither.
 /// `audit_log` is the default trail's path when none was named: a reachable
 /// server writes one there without being asked.
-fn check_log_file(log_file: &Path, audit_log: &Path, fs_root: Option<&Path>) -> Result<(), String> {
+fn check_log_file(
+    log_file: &Path,
+    audit_log: &Path,
+    fs_root: Option<&Path>,
+    checkpoint_root: Option<&Path>,
+) -> Result<(), String> {
     let log = location(log_file).map_err(|e| e.to_string())?;
     if location(audit_log).is_ok_and(|audit| audit == log) {
         return Err("it is the audit trail, which is one JSON object per line".to_string());
@@ -2213,6 +2219,16 @@ fn check_log_file(log_file: &Path, audit_log: &Path, fs_root: Option<&Path>) -> 
         if log.starts_with(&root) {
             return Err(format!(
                 "it resolves inside --fs-root {}, where an fs.write token could delete or overwrite it",
+                root.display()
+            ));
+        }
+    }
+    if let Some(root) = checkpoint_root {
+        let inside = shell_tunnel::checkpoint::is_within(log_file, root)
+            .map_err(|e| format!("it cannot be checked against --checkpoint-root: {e}"))?;
+        if inside {
+            return Err(format!(
+                "it is inside --checkpoint-root {}: every checkpoint would hold the log, and restoring one would change it",
                 root.display()
             ));
         }
