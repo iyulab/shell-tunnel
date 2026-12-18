@@ -16,12 +16,18 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   `checkpoints`: whether they are on for any token, and the folder, store and limits for a
   token holding `checkpoint`. `docs/USAGE.md` §3.5.
 
+- **What going back to a checkpoint would change.** `POST /api/v1/checkpoints/{id}/restore`
+  with `"dry_run": true` compares the folder with the checkpoint, optionally within `paths`,
+  and reports how many entries it would write and remove, and what it would leave alone and why.
+  It changes nothing; without `dry_run` it answers `501`. A capability of its own,
+  `checkpoint.restore`, also in the `operator` preset.
+
 ### Changed
 
 - **`--log-file` inside `--checkpoint-root` ends startup**, as one inside `--fs-root` does.
 
 - **Library (breaking).** `AppState` has a new field, `checkpoints`, `AuditEvent` has
-  `checkpoint_id`, and the `api::handlers::api_info` handler takes the caller's capabilities.
+  `checkpoint_id`, `dry_run`, `written` and `removed`, and the `api::handlers::api_info` handler takes the caller's capabilities.
 
 ## 0.36.0 — 2026-12-18
 

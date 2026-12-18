@@ -151,7 +151,11 @@ async fn send(
     )
 }
 
-const VERBS: [(Method, &str); 4] = [
+const VERBS: [(Method, &str); 5] = [
+    (
+        Method::POST,
+        "/api/v1/checkpoints/cp-0123456789abcdef/restore",
+    ),
     (Method::POST, "/api/v1/checkpoints"),
     (Method::GET, "/api/v1/checkpoints"),
     (Method::GET, "/api/v1/checkpoints/cp-0123456789abcdef"),
@@ -499,4 +503,227 @@ async fn a_label_past_the_limit_is_refused_and_recorded() {
     assert_eq!(lines[0]["kind"], "checkpoint.create.refused");
     assert_eq!(lines[0]["reason"], "label-too-long");
     assert_eq!(lines[0]["status"], 422);
+}
+
+impl Api {
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join("work").join(name)
+    }
+
+    async fn dry_run(&self, id: &str, body: Value) -> (StatusCode, Value) {
+        let uri = format!("/api/v1/checkpoints/{id}/restore");
+        self.call(Method::POST, &uri, Some(body)).await
+    }
+
+    /// The result of a dry run that was accepted.
+    async fn would_change(&self, id: &str, body: Value) -> Value {
+        let (status, accepted) = self.dry_run(id, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        assert_eq!(accepted["state"], "restoring", "{accepted}");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let uri = format!("/api/v1/checkpoints/{id}");
+            let (_, summary) = self.call(Method::GET, &uri, None).await;
+            if summary["state"] != "restoring" {
+                assert_eq!(summary["state"], "ready", "{summary}");
+                return summary["restore"].clone();
+            }
+            assert!(Instant::now() < deadline, "the dry run never finished");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// Every path under `dir` with its content and modification time.
+fn everything(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            let meta = std::fs::symlink_metadata(&path).expect("metadata");
+            // The server holds the lock file open to itself.
+            let content = if meta.is_dir() || path.ends_with("lock") {
+                Vec::new()
+            } else {
+                std::fs::read(&path).expect("read")
+            };
+            found.push((path.clone(), content, meta.modified().expect("mtime")));
+            if meta.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn a_dry_run_says_what_a_restore_would_change_and_changes_nothing() {
+    let api = Api::new();
+    std::fs::create_dir(api.file("gone")).expect("mkdir");
+    std::fs::write(api.file("gone/inside"), b"inside").expect("write");
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    std::fs::write(api.file("file"), b"edited").expect("write");
+    std::fs::write(api.file("new"), b"new content, in no checkpoint").expect("write");
+    std::fs::remove_dir_all(api.file("gone")).expect("remove");
+    let before = (
+        everything(&api.file("")),
+        everything(&api.dir.path().join("store")),
+    );
+
+    let all = api.would_change(&id, json!({ "dry_run": true })).await;
+    let some = api
+        .would_change(&id, json!({ "dry_run": true, "paths": ["gone/inside"] }))
+        .await;
+
+    assert_eq!(
+        all,
+        json!({ "outcome": "completed", "dry_run": true, "written": 3, "removed": 1,
+                "kept": [], "failed": [] })
+    );
+    assert_eq!(
+        (&some["written"], &some["removed"]),
+        (&json!(2), &json!(0)),
+        "the file and the directory it goes into: {some}"
+    );
+    let after = (
+        everything(&api.file("")),
+        everything(&api.dir.path().join("store")),
+    );
+    assert_eq!(before, after);
+    assert!(is_idle(&api.state));
+
+    let lines = api.trail(3).await;
+    assert_eq!(lines[1]["kind"], "checkpoint.restore", "{}", lines[1]);
+    assert_eq!(lines[1]["checkpoint_id"], json!(id));
+    assert_eq!(lines[1]["dry_run"], true);
+    assert_eq!(lines[1]["written"], 3);
+    assert_eq!(lines[1]["removed"], 1);
+    assert!(lines[1]["duration_ms"].is_u64());
+}
+
+/// Only its name would still say the file can be brought back.
+#[tokio::test]
+async fn content_missing_from_the_store_is_reported() {
+    let api = Api::new();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    std::fs::write(api.file("file"), b"edited").expect("write");
+    let hash: String = Sha256::digest(CONTENT)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let object = api.dir.path().join("store/objects").join(&hash[..2]);
+    // The store is read when it is opened, so it is damaged while closed.
+    let Api { dir, state } = api;
+    drop(state);
+    std::fs::write(object.join(&hash), b"short").expect("damage");
+    let reopened = Checkpoints::open(Settings {
+        root: dir.path().join("work"),
+        store: dir.path().join("store"),
+        keep: 5,
+        max_bytes: 1024 * 1024,
+        max_file_bytes: None,
+    })
+    .expect("open");
+    let api = Api {
+        dir,
+        state: AppState::new().with_checkpoints(reopened),
+    };
+
+    let result = api.would_change(&id, json!({ "dry_run": true })).await;
+
+    assert_eq!(result["outcome"], "failed", "{result}");
+    assert_eq!(
+        result["failed"],
+        json!([{ "path": "file", "reason": "damaged" }])
+    );
+    assert_eq!(result["written"], 0);
+}
+
+#[tokio::test]
+async fn a_restore_that_cannot_be_worked_out_is_refused_and_recorded() {
+    let api = Api::new();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+
+    let mut refused = vec![
+        (
+            json!({ "dry_run": true, "paths": ["nothing"] }),
+            "no-such-path",
+        ),
+        (json!({ "dry_run": true, "paths": [] }), "bad-path"),
+    ];
+    for path in ["", "/file", "../work/file", "./file", "file/", "a//b", ".."] {
+        refused.push((json!({ "dry_run": true, "paths": [path] }), "bad-path"));
+    }
+    if cfg!(windows) {
+        for path in ["C:file", "a\\b"] {
+            refused.push((json!({ "dry_run": true, "paths": [path] }), "bad-path"));
+        }
+    }
+    let count = refused.len();
+    for (body, code) in refused {
+        let (status, answer) = api.dry_run(&id, body.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+        assert_eq!(answer["error"], code, "{body}: {answer}");
+    }
+    let (status, _) = api
+        .dry_run(&id, json!({ "dry_run": true, "stop_procesess": true }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, answer) = api.dry_run(&id, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{answer}");
+    assert_eq!(answer["error"], "restore-not-available");
+    let (status, answer) = api
+        .dry_run("cp-0123456789abcdef", json!({ "dry_run": true }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+
+    // Nothing above left the job slot taken.
+    let job = api.checkpoints().begin(None).expect("begin");
+    let (status, answer) = api.dry_run(&id, json!({ "dry_run": true })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"], "checkpoint-busy", "{answer}");
+    let failed = job.id().to_string();
+    drop(job);
+    let (status, answer) = api.dry_run(&failed, json!({ "dry_run": true })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"], "checkpoint-not-ready", "{answer}");
+
+    let lines = api.trail(count + 4).await;
+    let refused = &lines[1];
+    assert_eq!(refused["kind"], "checkpoint.restore.refused", "{refused}");
+    assert_eq!(refused["reason"], "no-such-path");
+    assert_eq!(refused["status"], 422);
+    assert_eq!(refused["checkpoint_id"], json!(id));
+}
+
+/// Saving copies the folder; restoring replaces it. A token granted the one is
+/// not granted the other.
+#[tokio::test]
+async fn restoring_needs_a_capability_of_its_own() {
+    let api = Api::new();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    let uri = format!("/api/v1/checkpoints/{id}/restore");
+    for (capabilities, expected) in [
+        (
+            ["checkpoint"].into_iter().collect::<CapabilitySet>(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            ["checkpoint.restore"].into_iter().collect(),
+            StatusCode::ACCEPTED,
+        ),
+    ] {
+        let security = SecurityConfig::secure()
+            .with_api_key("key")
+            .with_capabilities(capabilities);
+        let app = create_secure_router(api.state.clone(), security).0;
+        let body = Some(json!({ "dry_run": true }));
+        let (status, answer) = send(app, Method::POST, &uri, Some("key"), body).await;
+        assert_eq!(status, expected, "{answer}");
+    }
+    assert!(preset("operator")
+        .expect("preset")
+        .satisfies("checkpoint.restore"));
 }

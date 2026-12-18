@@ -28,11 +28,7 @@ const ATTEMPTS: usize = 2;
 
 /// Run the job and record how it ended.
 pub(super) fn run(inner: &Inner, summary: &Summary, progress: &Progress) -> Summary {
-    let mut job = Saving {
-        inner,
-        progress,
-        added: Vec::new(),
-    };
+    let mut job = Saving::new(inner, progress);
     match job.save(summary) {
         Ok(done) => done,
         Err(failure) => {
@@ -40,6 +36,20 @@ pub(super) fn run(inner: &Inner, summary: &Summary, progress: &Progress) -> Summ
             fail(inner, summary, failure)
         }
     }
+}
+
+/// What a checkpoint taken now would record and leave out, storing nothing.
+pub(super) fn survey(inner: &Inner) -> Result<(Vec<Entry>, Vec<Skipped>), Failure> {
+    let progress = Progress::default();
+    let mut job = Saving {
+        storing: false,
+        ..Saving::new(inner, &progress)
+    };
+    let previous = job.previous()?;
+    let mut seen = job.gather(&previous)?;
+    seen.entries.sort_by(|a, b| a.path().cmp(b.path()));
+    seen.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((seen.entries, seen.skipped))
 }
 
 /// Record a job that did not finish.
@@ -130,49 +140,39 @@ struct Saving<'a> {
     progress: &'a Progress,
     /// Objects this job added, to be taken out again if it fails.
     added: Vec<String>,
+    /// Whether content goes into the store, or is only read and hashed.
+    storing: bool,
 }
 
-impl Saving<'_> {
+/// What going through the folder once found.
+#[derive(Default)]
+struct Gathered {
+    entries: Vec<Entry>,
+    skipped: Vec<Skipped>,
+    /// Files that did not fit, and where they are.
+    waiting: Vec<(String, PathBuf)>,
+    /// The content they hold, and its size.
+    needed: HashMap<String, u64>,
+}
+
+impl<'a> Saving<'a> {
+    fn new(inner: &'a Inner, progress: &'a Progress) -> Self {
+        Self {
+            inner,
+            progress,
+            added: Vec::new(),
+            storing: true,
+        }
+    }
+
     fn save(&mut self, summary: &Summary) -> Result<Summary, Failure> {
         let previous = self.previous()?;
-        let mut entries = Vec::new();
-        let mut skipped = Vec::new();
-        // Files that did not fit on the first pass.
-        let mut waiting: Vec<(String, PathBuf)> = Vec::new();
-        let mut needed: HashMap<String, u64> = HashMap::new();
-
-        let root = self.inner.root.clone();
-        walk(&root, &mut skipped, |found, skipped| {
-            match found {
-                Found::Dir { path, meta } => entries.push(Entry::Dir {
-                    path,
-                    mode: mode_of(&meta),
-                }),
-                Found::Link { path, target, kind } => {
-                    entries.push(Entry::Link { path, target, kind })
-                }
-                Found::File {
-                    path,
-                    location,
-                    meta,
-                } => {
-                    let captured = match self.unchanged(&previous, &path, &location, &meta) {
-                        Some(kept) => Captured::Held(kept),
-                        None => self.capture(&location)?,
-                    };
-                    match captured {
-                        Captured::Held(kept) => entries.push(self.entry(path, kept)),
-                        Captured::NoRoom { hash, size } => {
-                            needed.insert(hash, size);
-                            waiting.push((path, location));
-                        }
-                        Captured::Skip(reason) => skipped.push(Skipped { path, reason }),
-                    }
-                }
-            }
-            Ok::<(), Stop>(())
-        })
-        .map_err(Failure::from)?;
+        let Gathered {
+            mut entries,
+            mut skipped,
+            waiting,
+            needed,
+        } = self.gather(&previous)?;
 
         if !waiting.is_empty() {
             self.make_room(&entries, &needed)?;
@@ -202,7 +202,7 @@ impl Saving<'_> {
         self.inner.store.sync_objects(&self.added)?;
         self.inner.store.write_record(&Record {
             format: FORMAT,
-            root: root.display().to_string(),
+            root: self.inner.root.display().to_string(),
             summary: done.clone(),
             entries,
         })?;
@@ -212,6 +212,54 @@ impl Saving<'_> {
         });
         self.keep_to_count(&done.id);
         Ok(done)
+    }
+
+    /// Go through the folder once.
+    fn gather(&mut self, previous: &Option<Previous>) -> Result<Gathered, Failure> {
+        let Gathered {
+            mut entries,
+            mut skipped,
+            mut waiting,
+            mut needed,
+        } = Gathered::default();
+        let root = self.inner.root.clone();
+        walk(&root, &mut skipped, |found, skipped| {
+            match found {
+                Found::Dir { path, meta } => entries.push(Entry::Dir {
+                    path,
+                    mode: mode_of(&meta),
+                }),
+                Found::Link { path, target, kind } => {
+                    entries.push(Entry::Link { path, target, kind })
+                }
+                Found::File {
+                    path,
+                    location,
+                    meta,
+                } => {
+                    let captured = match self.unchanged(previous, &path, &location, &meta) {
+                        Some(kept) => Captured::Held(kept),
+                        None => self.capture(&location)?,
+                    };
+                    match captured {
+                        Captured::Held(kept) => entries.push(self.entry(path, kept)),
+                        Captured::NoRoom { hash, size } => {
+                            needed.insert(hash, size);
+                            waiting.push((path, location));
+                        }
+                        Captured::Skip(reason) => skipped.push(Skipped { path, reason }),
+                    }
+                }
+            }
+            Ok::<(), Stop>(())
+        })
+        .map_err(Failure::from)?;
+        Ok(Gathered {
+            entries,
+            skipped,
+            waiting,
+            needed,
+        })
     }
 
     fn entry(&self, path: String, kept: Kept) -> Entry {
@@ -335,7 +383,7 @@ impl Saving<'_> {
                 .max_bytes
                 .saturating_sub(locked.shelf.used())
         };
-        let mut staged = if before.len() <= room {
+        let mut staged = if self.storing && before.len() <= room {
             Some(Staged::new(&self.inner.store)?)
         } else {
             None
@@ -379,7 +427,7 @@ impl Saving<'_> {
             mode: mode_of(&after),
             hash: hash.clone(),
         };
-        if self.inner.lock().shelf.objects.contains(&hash) {
+        if !self.storing || self.inner.lock().shelf.objects.contains(&hash) {
             return Ok(Some(Captured::Held(kept)));
         }
         let Some(staged) = staged else {
@@ -688,6 +736,7 @@ mod tests {
                 bytes: 0,
                 skipped: Vec::new(),
                 failure: None,
+                restore: None,
             },
             readable: true,
         }
@@ -742,11 +791,7 @@ mod tests {
         let checkpoints = checkpoints_of(PathBuf::from("/proc/self"), &dir, 1);
         let status = checkpoints.inner.root.join("status");
         let progress = Progress::default();
-        let mut job = Saving {
-            inner: &checkpoints.inner,
-            progress: &progress,
-            added: Vec::new(),
-        };
+        let mut job = Saving::new(&checkpoints.inner, &progress);
 
         let read = job
             .read_once(&status, || ())
@@ -782,11 +827,7 @@ mod tests {
         let root = checkpoints.inner.root.clone();
         link_directory(&outside, &root.join("swapped"));
         let progress = Progress::default();
-        let mut job = Saving {
-            inner: &checkpoints.inner,
-            progress: &progress,
-            added: Vec::new(),
-        };
+        let mut job = Saving::new(&checkpoints.inner, &progress);
 
         let read = job
             .read_once(&root.join("swapped").join("private"), || ())
@@ -809,11 +850,7 @@ mod tests {
         #[cfg(windows)]
         std::os::windows::fs::symlink_file(target, root.join("swapped")).expect("symlink");
         let progress = Progress::default();
-        let mut job = Saving {
-            inner: &checkpoints.inner,
-            progress: &progress,
-            added: Vec::new(),
-        };
+        let mut job = Saving::new(&checkpoints.inner, &progress);
 
         let read = job
             .read_once(&root.join("swapped"), || ())
@@ -837,11 +874,7 @@ mod tests {
         let file = checkpoints.inner.root.join("log");
         fs::write(&file, b"one").expect("write");
         let progress = Progress::default();
-        let mut job = Saving {
-            inner: &checkpoints.inner,
-            progress: &progress,
-            added: Vec::new(),
-        };
+        let mut job = Saving::new(&checkpoints.inner, &progress);
 
         let torn = job
             .read_once(&file, || fs::write(&file, b"one two").expect("append"))

@@ -763,6 +763,7 @@ notices, which on default settings is hours.
 | `POST` | `/api/v1/processes/{id}/stdin`, `/api/v1/processes/{id}/signal` | `exec` |
 | `GET`, `POST` | `/api/v1/checkpoints` ([§3.5](#35-checkpoints)) | `checkpoint` |
 | `GET`, `DELETE` | `/api/v1/checkpoints/{id}` | `checkpoint` |
+| `POST` | `/api/v1/checkpoints/{id}/restore` | `checkpoint.restore` |
 | any | `/x/{name}`, `/x/{name}/…` — an exposed service ([§3.4](#34-exposed-services)); key in `X-Shell-Tunnel-Key` | `expose:{name}` or `expose:*` |
 
 `GET /api/v1/fs/uploads/{id}` needs `fs.write`, not `fs.read` — an upload session is a
@@ -1363,9 +1364,9 @@ so.
 A checkpoint saves one folder's tree as it is now (since 0.37.0). The server owns the
 folder and the place it is saved to; a caller decides when.
 
-**This release saves, lists and removes checkpoints. It cannot bring a folder back to
-one** — there is no restore request yet, and the store's layout is not a supported
-format to restore from by hand.
+**This release saves, lists and removes checkpoints, and says what going back to one
+would change. It cannot bring a folder back yet**, and the store's layout is not a
+supported format to restore from by hand.
 
 ```bash
 shell-tunnel -k $KEY --preset operator \
@@ -1388,8 +1389,9 @@ else, and a store another running server is using.
 | `GET` | `/api/v1/checkpoints` | `{"checkpoints":[…]}`, newest first |
 | `GET` | `/api/v1/checkpoints/{id}` | one checkpoint |
 | `DELETE` | `/api/v1/checkpoints/{id}` | `204`; content other checkpoints use stays |
+| `POST` | `/api/v1/checkpoints/{id}/restore` — body `{"dry_run":true,"paths":["…"]}` | `202` and the checkpoint, `state: "restoring"` |
 
-All four need the `checkpoint` capability. Creating answers at once because a large
+The last needs the `checkpoint.restore` capability, the others `checkpoint`. Creating answers at once because a large
 folder takes longer than a relayed request may wait; poll the checkpoint until its
 `state` is `ready` or `failed`. Poll about once a second or slower: a request made
 directly to the server counts against its rate limit, 100 a minute by default (§4).
@@ -1422,9 +1424,46 @@ curl -s -H "Authorization: Bearer $KEY" \
 | `upload_staging` | is the `.shell-tunnel-uploads` folder of uploads in progress |
 | `foreign_hard_link` | Unix: has a second name elsewhere and belongs to someone other than the folder's owner |
 
+**What a restore would change.** With `dry_run` the server goes through the folder as it
+is now and compares it with the checkpoint, changing neither the folder nor the store.
+`paths` limits it to those entries and what is under them, written as a checkpoint lists
+them: relative to the folder, `/` between names. Poll the checkpoint, which needs
+`checkpoint`; when its `state` is `ready` again, `restore` holds the result:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"dry_run":true}' \
+  http://127.0.0.1:3000/api/v1/checkpoints/cp-6f1c0d9a2b7e4c31/restore
+
+curl -s -H "Authorization: Bearer $KEY" \
+  http://127.0.0.1:3000/api/v1/checkpoints/cp-6f1c0d9a2b7e4c31
+# {"id":"cp-6f1c0d9a2b7e4c31","state":"ready",…,"restore":{"outcome":"completed",
+#  "dry_run":true,"written":12,"removed":3,
+#  "kept":[{"path":"cache/big.iso","reason":"cannot_be_saved"}],"failed":[]}}
+```
+
+`written` and `removed` count files, directories and links; one that would change kind is
+in both. A file differs when its content or, on Unix, its permissions do — a modification
+time alone is no difference. The result is kept until the next one for that checkpoint or
+until the server stops. `kept` is what would be left as it is:
+
+| `reason` | The path |
+|---|---|
+| `cannot_be_saved` | is there now, and a checkpoint could not hold it, so changing it could not be undone. For a directory, this goes for all it holds |
+| `not_in_checkpoint` | is in the checkpoint's `skipped`: it was there and was not saved, whether or not it is there now |
+| `holds_kept` | is a directory with something kept in it |
+| `parent_not_a_directory` | should be in a directory, where there now is something else that `paths` does not include |
+
+`failed` lists files whose content the store no longer holds whole (`damaged`); then, or
+when the folder could not be read (`message` says why), `outcome` is `failed`. A dry run
+does not say whether the store has room for the checkpoint a restore takes first.
+
+Without `dry_run` the answer is `501 restore-not-available`.
+
 Links are recorded as links and not followed. Consistency is per file, not one instant
-of the whole folder: a caller that needs an instant stops its processes first. Owners,
-permissions beyond the Unix execute bit, and extended attributes are not recorded.
+of the whole folder: a caller that needs an instant stops its processes first. Of
+permissions, only the Unix read, write and execute bits are recorded; owners, access
+control lists and extended attributes are not.
 
 **Failure.** A checkpoint that ends `failed` carries `failure: {"reason","message"}`:
 `store_full` (it does not fit), `interrupted` (the server stopped before it finished),
@@ -1438,7 +1477,7 @@ one a caller asked for, and none at all when removing every other one would not 
 enough; the new checkpoint then fails with `store_full`. Content is stored once however
 many files or checkpoints hold it. The byte limit counts file content, not the records.
 
-**One job at a time.** While a checkpoint is being saved or removed, another `POST` or
+**One job at a time.** While a checkpoint is being saved, removed or compared, another `POST` or
 `DELETE` answers `409 checkpoint-busy`. A device following its relay's version does not
 update while one runs.
 
@@ -1455,7 +1494,7 @@ against accidents, not against a process that sets out to destroy it. Without
 With them, a token holding `checkpoint` is told `enabled`, `root`, `store`, `limits`
 (`keep`, `max_bytes`, `max_file_bytes`) and `usage` (`checkpoints`, `bytes`); any other
 valid token is told `{"enabled": true}` and no more. With authentication off everything
-is told. A server without the flags answers the four
+is told. A server without the flags answers these
 requests with `501 checkpoints-not-enabled`; a server older than the feature answers
 `404` and has no `checkpoints` section.
 
@@ -1476,6 +1515,7 @@ Each token carries a set of capabilities; each route declares the one it needs:
 | `fs.read` | `list`, `stat`, read/download a file |
 | `fs.write` | delete a file or a directory tree, make a directory, move an entry, write a small file in one request, and the whole upload-session lifecycle (including reading a session's own resume point) |
 | `checkpoint` | save the configured folder, and list, read and remove checkpoints ([§3.5](#35-checkpoints)) |
+| `checkpoint.restore` | ask what bringing the folder back to a checkpoint would change; this release does not bring it back ([§3.5](#35-checkpoints)) |
 | `action:<id>` | run the named action `<id>` ([§3.2](#32-named-actions)), and nothing else |
 | `action:*` | run every named action this server defines |
 | `expose:<name>` | reach the service exposed as `<name>` ([§3.4](#34-exposed-services)), and nothing else |
@@ -1489,7 +1529,7 @@ Presets are a convenience, not a wire contract:
 
 | Preset | Capabilities |
 |---|---|
-| `operator` | `exec`, `session.read`, `session.manage`, `fs.read`, `fs.write`, `checkpoint` (since 0.37.0), `action:*` — not `expose:*` |
+| `operator` | `exec`, `session.read`, `session.manage`, `fs.read`, `fs.write`, `checkpoint` and `checkpoint.restore` (since 0.37.0), `action:*` — not `expose:*` |
 | `file-write` | `fs.read`, `fs.write` — no `exec` |
 | `file-read` | `fs.read` — no `exec` |
 | `full-control` | `*` |
@@ -1804,6 +1844,8 @@ capability token is the access control — withhold `exec` to deny execution.
 | `checkpoint.create.refused` | a checkpoint was not taken: another job was running, its label was too long, or it did not fit | `status` and `reason` (`checkpoint-busy`, `label-too-long`, `checkpoint-failed`) for the refused request; `checkpoint_id` and `reason` (`store-full`) for one that did not fit |
 | `checkpoint.delete` | a checkpoint was removed on request. Removal to stay within the limits writes nothing, and neither does listing or reading checkpoints | `checkpoint_id` |
 | `checkpoint.delete.refused` | a removal was refused | `status`, `reason` (`checkpoint-busy`, `checkpoint-not-found`, `bad-id`, `checkpoint-failed`), `checkpoint_id` (not for `bad-id`) |
+| `checkpoint.restore` | a restore was worked out (§3.5) | `checkpoint_id`, `dry_run`, `written`, `removed`, `duration_ms`; `reason` (`io`, `damaged`) when its outcome is `failed` |
+| `checkpoint.restore.refused` | a restore was refused. A body that does not parse, and one without `dry_run`, write nothing | `status`, `reason` (`checkpoint-busy`, `checkpoint-not-ready`, `checkpoint-not-found`, `checkpoint-of-another-folder`, `bad-id`, `bad-path`, `no-such-path`, `checkpoint-failed`), `checkpoint_id` unless it was not an id |
 | `process.delete` | a handle removed | `process_id`, `reason` (`ended` when its process was still running and was ended, `removed` when it had exited, `server-stopping` for each process a server stop ends) |
 | `upload.start` | a session opened | `file` (destination), `bytes` (declared size), `upload_id` |
 | `upload.refused` | a session the server declined to open | `file`, `status`, `reason` (`destination-busy`, `destination-is-directory`, `reserved-path`, `bad-digest`, `too-many-uploads`, `io-error` — the same code the HTTP body carries). No `upload_id`: no session was opened to name |
@@ -2596,6 +2638,9 @@ startup rather than serving local-only.
 | `501 checkpoints-not-enabled` | this server was started without `--checkpoint-root` | start it with the flags, or do without |
 | `409 checkpoint-busy` | a checkpoint is being saved or removed | poll the running one and send again; nothing was started |
 | `422 label-too-long` | a checkpoint's label is over 200 characters | shorten it; nothing was started |
+| `422 bad-path` / `no-such-path` | a restore's `paths` has an entry that is not a path inside the folder, or is in neither the checkpoint nor the folder | write it as the checkpoint lists paths: `/` between names, no `.` or `..` |
+| `409 checkpoint-not-ready` / `checkpoint-of-another-folder` | a restore was asked of a checkpoint that failed, or that was taken with another `--checkpoint-root` | choose another checkpoint |
+| `501 restore-not-available` | a restore was asked for without `dry_run` | this version cannot restore |
 | `relay refused this connection: HTTP 429` | the relay is rate limiting this device's **address**, not rejecting the device | transient — the device keeps retrying and attaches once the address is under the limit. If it persists, something else on this outbound address is spending the relay's per-address budget: raise the relay's limit, or give the device an address of its own |
 | `could not open a data connection to the relay: the relay answered HTTP 429 …` (device log, `WARN`) | same cause, on a replacement data connection: the device stays attached but cannot refill its pool, so callers get `503` | same remedy. Before 0.25.0 a caller sharing the device's address caused this with nothing but its own upload, and the line was `debug` only |
 | `could not open a data connection to the relay: <reason>. Requests to this device answer 503 while none is waiting` (device log, `WARN`) | a replacement data connection failed for the reason named — `could not connect`, `the TLS handshake failed`, `the relay refused the upgrade: HTTP <status>`, `the handshake failed`, `no answer from the relay within <time>`. The device stays attached but cannot refill its pool, so callers get `503 no data connection available`. Said once per distinct reason a minute, with `(N more like it since the last report)` | fix what the reason names. Before this release every reason but `429` was `debug` only, so a device could answer `503` for as long as the cause lasted while its log said it was attached |

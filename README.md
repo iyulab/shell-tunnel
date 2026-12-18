@@ -217,7 +217,7 @@ directory (`--audit-log` puts it elsewhere). Naming a scope yourself still wins 
 `--preset full-control` keeps the wildcard. Note what `operator` is and is not:
 it holds every capability this version defines except `expose:*` — reaching a service
 exposed with `--expose` is granted by name. A capability a later version adds is in
-`operator` only if that version puts it there: 0.36.0 did with `checkpoint`, whose
+`operator` only if that version puts it there: 0.37.0 did with `checkpoint`, whose
 files `exec` already reaches. The narrowing presets are `file-read` and
 `file-write`, and `action:<id>` grants are narrower still. Keep rate limiting on, and treat the URL and token as credentials. TLS is not optional over the internet — `--tls-self-signed`
 on the relay is one flag, and the fingerprint it prints keeps the connection

@@ -505,6 +505,7 @@ fn stand_in(id: &str, created_at: u64, reason: FailureReason, message: String) -
         bytes: 0,
         skipped: Vec::new(),
         failure: Some(Failure { reason, message }),
+        restore: None,
     }
 }
 

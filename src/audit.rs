@@ -153,6 +153,15 @@ pub struct AuditEvent {
     /// The checkpoint a `checkpoint.*` event is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_id: Option<String>,
+    /// Whether a `checkpoint.restore` only worked out what it would change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    /// How many entries a `checkpoint.restore` put in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<u64>,
+    /// How many entries a `checkpoint.restore` took away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u64>,
 }
 
 impl AuditEvent {
@@ -185,6 +194,9 @@ impl AuditEvent {
             target: None,
             expose: None,
             checkpoint_id: None,
+            dry_run: None,
+            written: None,
+            removed: None,
         }
     }
 
@@ -302,6 +314,14 @@ impl AuditEvent {
     pub fn with_saved(mut self, files: u64, bytes: u64) -> Self {
         self.entries = Some(files);
         self.bytes = Some(bytes);
+        self
+    }
+
+    /// Record what a restore changed, or for a dry run would change.
+    pub fn with_restored(mut self, dry_run: bool, written: u64, removed: u64) -> Self {
+        self.dry_run = Some(dry_run);
+        self.written = Some(written);
+        self.removed = Some(removed);
         self
     }
 

@@ -380,6 +380,10 @@ pub fn required_capability(method: &Method, matched_path: &str) -> RequiredCapab
         (_, "/api/v1/checkpoints" | "/api/v1/checkpoints/{id}") => {
             Capability(crate::checkpoint::CAPABILITY)
         }
+        // Apart from saving: it replaces what is in the folder.
+        (_, "/api/v1/checkpoints/{id}/restore") => {
+            Capability(crate::checkpoint::RESTORE_CAPABILITY)
+        }
         ("GET", "/api/v1/fs/list") => Capability("fs.read"),
         ("GET", "/api/v1/fs/stat") => Capability("fs.read"),
         ("GET", "/api/v1/fs/file") => Capability("fs.read"),
@@ -1353,6 +1357,7 @@ fn checkpoint_routes() -> Router<AppState> {
     Router::new()
         .route("/", get(c::list).post(c::create))
         .route("/{id}", get(c::get).delete(c::delete))
+        .route("/{id}/restore", post(c::restore))
 }
 
 /// Filesystem routes, shared by the plain and the secured router.
