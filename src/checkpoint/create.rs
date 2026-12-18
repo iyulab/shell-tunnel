@@ -238,14 +238,7 @@ impl<'a> Saving<'a> {
         let root = self.inner.root.clone();
         walk(&root, &mut skipped, |found, skipped| {
             match found {
-                Found::Dir {
-                    path,
-                    location,
-                    meta,
-                } => entries.push(Entry::Dir {
-                    path,
-                    guard: guard_of_dir(&meta, &location),
-                }),
+                Found::Dir { path, guard } => entries.push(Entry::Dir { path, guard }),
                 Found::Link { path, target, kind } => {
                     entries.push(Entry::Link { path, target, kind })
                 }
@@ -334,11 +327,7 @@ impl<'a> Saving<'a> {
         };
         #[cfg(windows)]
         let (now, guard) = {
-            let (identity, access) = beneath::identity_at(location);
-            let guard = Guard {
-                access,
-                ..Guard::default()
-            };
+            let (identity, guard) = beneath::identity_at(location)?;
             (stamp_of(meta, identity), guard)
         };
         #[cfg(not(windows))]
@@ -445,10 +434,13 @@ impl<'a> Saving<'a> {
             return Ok(None);
         }
 
+        let Some(guard) = guard_of_open(&after, &source) else {
+            return skip(SkipReason::Unreadable);
+        };
         let hash = hasher.finish();
         let kept = Kept {
             stamp,
-            guard: guard_of_open(&after, &source),
+            guard,
             hash: hash.clone(),
         };
         if !self.storing || self.inner.lock().shelf.objects.contains(&hash) {
@@ -740,7 +732,7 @@ fn guard_of(meta: &Metadata) -> Guard {
     Guard {
         mode: Some(meta.permissions().mode() & 0o777),
         owner: Some((meta.uid(), meta.gid())),
-        access: None,
+        ..Guard::default()
     }
 }
 
@@ -749,30 +741,30 @@ fn guard_of(_meta: &Metadata) -> Guard {
     Guard::default()
 }
 
+/// `None` when the file would not say: recorded without it, it would come back
+/// open to whoever its directory lets in.
 #[cfg(windows)]
-fn guard_of_open(_meta: &Metadata, file: &fs::File) -> Guard {
-    Guard {
-        access: super::access::of(file).ok(),
+fn guard_of_open(_meta: &Metadata, file: &fs::File) -> Option<Guard> {
+    Some(Guard {
+        access: super::access::if_kept(file).ok()?,
         ..Guard::default()
-    }
+    })
 }
 
 #[cfg(not(windows))]
-fn guard_of_open(meta: &Metadata, _file: &fs::File) -> Guard {
-    guard_of(meta)
+fn guard_of_open(meta: &Metadata, _file: &fs::File) -> Option<Guard> {
+    Some(guard_of(meta))
 }
 
+/// The same, of a directory.
 #[cfg(windows)]
-fn guard_of_dir(_meta: &Metadata, location: &Path) -> Guard {
-    Guard {
-        access: beneath::access_at(location),
-        ..Guard::default()
-    }
+pub(super) fn guard_of_dir(_meta: &Metadata, location: &Path) -> Option<Guard> {
+    beneath::dir_guard_at(location)
 }
 
 #[cfg(not(windows))]
-fn guard_of_dir(meta: &Metadata, _location: &Path) -> Guard {
-    guard_of(meta)
+pub(super) fn guard_of_dir(meta: &Metadata, _location: &Path) -> Option<Guard> {
+    Some(guard_of(meta))
 }
 
 #[cfg(test)]

@@ -67,6 +67,10 @@ pub(super) struct Guard {
     /// Windows: see `access`. Not there in a record 0.37.0 wrote either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    /// Windows: the security identifier a directory belongs to. It is not
+    /// given back, only compared: an owner can always let themselves in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_sid: Option<String>,
 }
 
 /// One path in a checkpoint.

@@ -8,6 +8,8 @@
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use super::store::Guard;
 use super::SkipReason;
 
 /// Open the file at `location`, which lies under `root` (canonical), reaching
@@ -76,25 +78,34 @@ impl Listed {
 pub(super) type Identity = (Option<(i64, i64)>, Option<u64>);
 
 /// What tells the file at `location` apart from its earlier self, beyond its
-/// size and modification time, and who may do what with it. Nothing when it
+/// size and modification time, and who may do what with it. `None` when it
 /// cannot be asked.
 #[cfg(windows)]
-pub(super) fn identity_at(location: &Path) -> (Identity, Option<String>) {
-    match imp::open_to_ask_all(location) {
-        Ok(file) => (imp::identity(&file), super::access::of(&file).ok()),
-        Err(_) => {
-            let file = imp::open_to_ask(location);
-            (file.map_or((None, None), |f| imp::identity(&f)), None)
-        }
-    }
+pub(super) fn identity_at(location: &Path) -> Option<(Identity, Guard)> {
+    let file = imp::open_to_ask_all(location).ok()?;
+    let guard = Guard {
+        access: super::access::if_kept(&file).ok()?,
+        ..Guard::default()
+    };
+    Some((imp::identity(&file), guard))
 }
 
-/// Who may do what with the directory at `location`.
+/// Who may do what with the directory at `location`, and whose it is. `None`
+/// when it cannot be asked.
 #[cfg(windows)]
-pub(super) fn access_at(location: &Path) -> Option<String> {
+pub(super) fn dir_guard_at(location: &Path) -> Option<Guard> {
     let directory = imp::open_to_ask_all(location).ok()?;
-    let here = imp::final_path(&directory).is_ok_and(|found| found == location);
-    here.then(|| super::access::of(&directory).ok()).flatten()
+    if imp::final_path(&directory).ok()? != location {
+        return None;
+    }
+    let Some(access) = super::access::if_kept(&directory).ok()? else {
+        return Some(Guard::default());
+    };
+    Some(Guard {
+        access: Some(access),
+        owner_sid: Some(super::private::owner_of(&directory).ok()?),
+        ..Guard::default()
+    })
 }
 
 /// The same, of a file already open.

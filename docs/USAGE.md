@@ -1463,6 +1463,7 @@ outlasts a restart. `kept` is what is left as it is:
 | `holds_kept` | is a directory with something kept in it |
 | `parent_not_a_directory` | should be in a directory, where there now is something else that `paths` does not include |
 | `link_privilege` | Windows: is or should be a symbolic link, which the server's account may not make. Looked at when the server starts; junctions are not affected |
+| `belongs_to_another` | (since 0.37.2) is a directory that belongs to someone else than when it was saved, and not to the server's account, which cannot give it back: they could open what is put into it. This goes for all it holds. Remove the directory and restore again |
 
 `outcome` is `completed` when all the rest is as the checkpoint has it, and `failed` when
 something is not. `message` says why when nothing was changed at all; otherwise `failed`
@@ -1499,7 +1500,8 @@ be lost.
 A restored file is a new file: it belongs to the server's account — on Unix, where that is
 root, to the user and group it had when it was saved — and it no longer shares its content
 with other names it had. A server running as root also gives back a file or directory that
-belongs to someone else by now; any other server leaves the owner as it is, and gives a
+belongs to someone else by now; any other server leaves such a directory alone with all
+it holds (`belongs_to_another`) and such a file's owner as it is, and gives a
 file it writes the group it had only if its account is in that group. Where the group is
 not the one that was saved, the group gets no more than everyone else has. A checkpoint
 0.37.0 took does not say whose anything was: what is written from it belongs to the
@@ -1512,10 +1514,15 @@ keeps its read-only, hidden and system attributes and its creation time, but not
 data streams, compression or encryption. From a checkpoint 0.37.0 took, a file that is
 missing gets only what its directory gives.
 
-**Windows: who owns a file is not recorded, and what is restored belongs to the server's
-account.** An owner can always change who has access. So do not restore a folder in which
-someone could have put a directory of their own in place of one they may not enter: it
-stays theirs, and they can let themselves in to what is restored into it.
+**Windows: who owned something is not given back.** What is restored belongs to the server's
+account. An owner can always change who has access, so a directory that has become someone
+else's is left alone with all it holds (`belongs_to_another`). A checkpoint from before
+0.37.2 does not say whose a directory was: do not restore one in a folder in which someone
+could have put a directory of their own in place of one they may not enter.
+
+A directory whose access cannot be set gets nothing put into it: it and what belongs in it
+are in `failed`. One whose access list the server's account may not read is not saved, and
+is in `skipped` as `unreadable`.
 
 Links are recorded as links and not followed. Consistency is per file, not one instant
 of the whole folder: a caller that needs an instant stops its processes first. Of

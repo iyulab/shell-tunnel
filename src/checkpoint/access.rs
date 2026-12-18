@@ -114,6 +114,16 @@ pub(super) fn of(file: &File) -> io::Result<String> {
     Ok(format!("D:{protected}{}", entries.trim_end_matches('\0')))
 }
 
+/// The same, or `None` where the filesystem keeps no such thing. That it keeps
+/// one and would not say is an error: it must not pass for nothing.
+pub(super) fn if_kept(file: &File) -> io::Result<Option<String>> {
+    match of(file) {
+        // Not a function it has, not supported.
+        Err(e) if matches!(e.raw_os_error(), Some(1 | 50)) => Ok(None),
+        said => said.map(Some),
+    }
+}
+
 /// Make `access` what is said of `file` itself. It has to be open for
 /// `READ_CONTROL` and `WRITE_DAC`.
 pub(super) fn give(file: &File, access: &str) -> io::Result<()> {

@@ -15,8 +15,8 @@ use super::place::{self, Parent};
 use super::store::{Entry, Guard, LinkKind, Record, Store};
 use super::walk::{walk, Found};
 use super::{
-    create, Failed, FailedReason, Inner, Kept, KeptReason, Outcome, Progress, Restore, Restoring,
-    Skipped, State,
+    create, private, Failed, FailedReason, Inner, Kept, KeptReason, Outcome, Progress, Restore,
+    Restoring, Skipped, State,
 };
 
 /// The changes that turn one record into another.
@@ -240,6 +240,12 @@ fn apply(inner: &Inner, plan: &Plan<'_>, now: &[Entry], result: &mut Restore) {
 
     let mut guards = Vec::new();
     for entry in &plan.write {
+        // It would be in a directory that others may still be able to open.
+        let above = ancestors(entry.path()).find_map(|path| failed.get(path).copied());
+        if let Some(reason) = above {
+            failed.entry(entry.path()).or_insert(reason);
+            continue;
+        }
         let there = staying.get(entry.path()).copied();
         let written = hand.at(entry.path(), |parent, name| match entry {
             Entry::Dir { guard, .. } if there.is_some() => parent.take_back_dir(name, guard),
@@ -392,6 +398,12 @@ pub(super) fn compare<'a>(
             kept.insert(path.to_string(), KeptReason::LinkPrivilege);
         }
     }
+    for entry in target.iter().filter(|e| touches_scope(e.path())) {
+        let current = present.get(entry.path()).copied();
+        if current.is_some_and(|current| belongs_to_another(current, entry, able)) {
+            kept.insert(entry.path().to_string(), KeptReason::BelongsToAnother);
+        }
+    }
     for (left_out, reason) in [
         (target_left_out, KeptReason::NotInCheckpoint),
         // Last, so that it is the reason given for a path in both.
@@ -513,10 +525,26 @@ fn same(now: &Entry, target: &Entry, able: Able) -> bool {
     }
 }
 
-/// What one of them does not say is no difference.
+/// Whether a directory is someone else's than when it was saved and stays it.
+/// Whoever that is could open what is put into it, whatever it is set to.
+fn belongs_to_another(now: &Entry, target: &Entry, able: Able) -> bool {
+    fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+        a.is_some() && b.is_some() && a != b
+    }
+    let (Entry::Dir { guard: now, .. }, Entry::Dir { guard: target, .. }) = (now, target) else {
+        return false;
+    };
+    let user = |guard: &Guard| guard.owner.map(|(user, _)| user);
+    let another = differ(user(now), user(target))
+        || differ(now.owner_sid.as_ref(), target.owner_sid.as_ref());
+    another && !able.owners && !private::belongs_to_us(now)
+}
+
+/// What the checkpoint does not say is no difference. What cannot be told of
+/// what is there now is one.
 fn guarded_alike(now: &Guard, target: &Guard, able: Able) -> bool {
-    fn alike<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
-        a.is_none() || b.is_none() || a == b
+    fn alike<T: PartialEq>(now: &Option<T>, target: &Option<T>) -> bool {
+        target.is_none() || now == target
     }
     now.mode == target.mode
         && (!able.owners || alike(&now.owner, &target.owner))
@@ -679,6 +707,51 @@ mod tests {
             1,
             "the mode alone"
         );
+    }
+
+    /// Nor is anything put into a directory its new owner could open again.
+    #[test]
+    fn a_directory_that_became_someone_elses_is_left_alone_with_all_it_holds() {
+        // What a server that cannot give anything back would do.
+        let told = |now: &[Entry], target: &[Entry], paths: Option<&[String]>| -> Seen {
+            let able = Able {
+                links: true,
+                owners: false,
+            };
+            let plan = compare(now, &[], target, &[], paths, able);
+            let names = |all: &[&Entry]| all.iter().map(|e| e.path().to_string()).collect();
+            let kept = plan.kept.into_iter().map(|k| (k.path, k.reason));
+            (names(&plan.write), names(&plan.remove), kept.collect())
+        };
+        let of = |owner, owner_sid: Option<&str>| {
+            let guard = Guard {
+                owner,
+                owner_sid: owner_sid.map(str::to_string),
+                ..mode(0o700)
+            };
+            let path = "d".to_string();
+            vec![Entry::Dir { path, guard }, file("f", "new")]
+        };
+        let (one, another) = (4_000_000_001, 4_000_000_002);
+        for (now, mut target) in [
+            (of(Some((another, 1)), None), of(Some((one, 1)), None)),
+            (
+                of(None, Some("S-1-5-21-1-2-3-1002")),
+                of(None, Some("S-1-5-21-1-2-3-1001")),
+            ),
+        ] {
+            target.push(file("d/inside", "x"));
+            let left = [("d", KeptReason::BelongsToAnother)];
+            assert_eq!(told(&now, &target, None), seen(&[], &[], &left));
+            let inside = ["d/inside".to_string()];
+            assert_eq!(
+                told(&now, &target, Some(&inside)),
+                seen(&[], &[], &left),
+                "asked for by itself"
+            );
+            let same = told(&target[..1], &target, None);
+            assert_eq!(same, seen(&["d/inside", "f"], &[], &[]), "still theirs");
+        }
     }
 
     #[test]

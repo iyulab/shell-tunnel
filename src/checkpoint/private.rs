@@ -8,6 +8,8 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::Path;
 
+use super::store::Guard;
+
 /// Whether `path`, if there is anything there, is a directory of this server's
 /// own. Asked before it is used or its permissions are changed.
 pub(super) fn is_ours_if_present(path: &Path) -> io::Result<bool> {
@@ -37,6 +39,25 @@ pub(super) fn only_ours() -> io::Result<String> {
     imp::only_ours()
 }
 
+/// Whom `file` belongs to, as a security identifier. It has to be open for
+/// `READ_CONTROL`.
+#[cfg(windows)]
+pub(super) fn owner_of(file: &fs::File) -> io::Result<String> {
+    imp::owner_of(file)
+}
+
+/// Whether whoever this security identifier stands for is this account, or may
+/// do anything anyway.
+#[cfg(windows)]
+pub(super) fn is_trusted(owner: &str) -> bool {
+    imp::is_trusted(owner)
+}
+
+/// The same, of whom something with this guard belongs to.
+pub(super) fn belongs_to_us(guard: &Guard) -> bool {
+    imp::belongs_to_us(guard)
+}
+
 /// How a file in the store is opened.
 pub(super) fn file() -> OpenOptions {
     let mut options = OpenOptions::new();
@@ -62,6 +83,14 @@ mod imp {
         Ok(owner == unsafe { libc::geteuid() })
     }
 
+    pub(super) fn belongs_to_us(guard: &super::Guard) -> bool {
+        // SAFETY: takes nothing and cannot fail.
+        let this = unsafe { libc::geteuid() };
+        guard
+            .owner
+            .is_some_and(|(user, _)| user == 0 || user == this)
+    }
+
     pub(super) fn create_dir(path: &Path) -> io::Result<()> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -82,18 +111,23 @@ mod imp {
     use std::fs;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         GetTokenInformation, SetFileSecurityW, TokenUser, DACL_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         PSID, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -102,14 +136,31 @@ mod imp {
     const ADMINISTRATORS: &str = "S-1-5-32-544";
 
     pub(super) fn owned_by_this_account(path: &Path) -> io::Result<bool> {
-        let path = wide(path.as_os_str());
+        let itself = fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let owner = owner_of(&itself)?;
+        Ok(owner == SYSTEM || owner == ADMINISTRATORS || owner == this_account()?)
+    }
+
+    pub(super) fn is_trusted(owner: &str) -> bool {
+        let this = || this_account().is_ok_and(|this| owner == this);
+        owner == SYSTEM || owner == ADMINISTRATORS || this()
+    }
+
+    pub(super) fn belongs_to_us(guard: &super::Guard) -> bool {
+        guard.owner_sid.as_deref().is_some_and(is_trusted)
+    }
+
+    pub(super) fn owner_of(file: &fs::File) -> io::Result<String> {
         let mut owner: PSID = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: the path is NUL-terminated; `owner` points into `descriptor`,
-        // which is read before it is freed, once.
-        let owner = unsafe {
-            let status = GetNamedSecurityInfoW(
-                path.as_ptr(),
+        // SAFETY: the handle is open; `owner` points into `descriptor`, which
+        // is read before it is freed, once.
+        unsafe {
+            let status = GetSecurityInfo(
+                file.as_raw_handle(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION,
                 &mut owner,
@@ -121,11 +172,14 @@ mod imp {
             if status != ERROR_SUCCESS {
                 return Err(io::Error::from_raw_os_error(status as i32));
             }
-            let text = sid_text(owner);
+            let text = if owner.is_null() {
+                Err(io::Error::other("it belongs to nobody"))
+            } else {
+                sid_text(owner)
+            };
             LocalFree(descriptor);
-            text?
-        };
-        Ok(owner == SYSTEM || owner == ADMINISTRATORS || owner == this_account()?)
+            text
+        }
     }
 
     pub(super) fn create_dir(path: &Path) -> io::Result<()> {
@@ -230,6 +284,10 @@ mod imp {
 
     pub(super) fn owned_by_this_account(_path: &Path) -> io::Result<bool> {
         Ok(true)
+    }
+
+    pub(super) fn belongs_to_us(_guard: &super::Guard) -> bool {
+        true
     }
 
     pub(super) fn create_dir(path: &Path) -> io::Result<()> {

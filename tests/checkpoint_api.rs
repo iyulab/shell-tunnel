@@ -1139,6 +1139,80 @@ async fn who_may_open_what_is_as_it_was_after_a_restore() {
     assert_eq!(again["written"], 0, "{again}");
 }
 
+/// A directory put where a closed one was, which this server's account can list
+/// and write in but not close: nothing that was saved goes into it. Run with the
+/// privilege to restore files switched on, as some shells do for an
+/// administrator, it can close it after all, and then has to.
+#[cfg(windows)]
+#[tokio::test]
+async fn nothing_is_put_into_a_directory_that_cannot_be_closed() {
+    let rights = "RD,WD,AD,X,RA,WA,REA,WEA,DE,DC,S";
+    for (reads_list, left, reason) in [
+        (false, "kept", "cannot_be_saved"),
+        (true, "failed", "denied"),
+    ] {
+        let api = Api::new();
+        std::fs::create_dir(api.file("dir")).expect("mkdir");
+        let closed = ["/inheritance:r", "/grant", "*S-1-3-4:(OI)(CI)F"];
+        icacls(&api.file("dir"), &closed);
+        std::fs::write(api.file("dir/inside"), b"secret").expect("write");
+        let before = access(&api.file("dir"));
+        let id = api.created().await["id"].as_str().expect("id").to_string();
+
+        std::fs::remove_dir_all(api.file("dir")).expect("remove");
+        std::fs::create_dir(api.file("dir")).expect("mkdir");
+        // What its owner may do is said too, and is less than an owner has.
+        let more = if reads_list { ",RC" } else { "" };
+        let open = format!("*S-1-3-4:(OI)(CI)({rights}{more})");
+        icacls(&api.file("dir"), &["/inheritance:r", "/grant", &open]);
+
+        let result = api.restored(&id, json!({})).await;
+
+        if api.file("dir/inside").exists() {
+            assert_eq!(access(&api.file("dir")), before, "{result}");
+            continue;
+        }
+        let said = result[left].as_array().expect("list").iter();
+        let said = said.clone().find(|one| one["path"] == "dir");
+        assert_eq!(said.expect("dir")["reason"], reason, "{result}");
+    }
+}
+
+/// Whoever owns a directory can let themselves in whatever it is set to.
+#[cfg(windows)]
+#[tokio::test]
+async fn nothing_is_put_into_a_directory_that_became_someone_elses() {
+    let api = Api::new();
+    std::fs::create_dir(api.file("dir")).expect("mkdir");
+    let closed = ["/inheritance:r", "/grant", "*S-1-3-4:(OI)(CI)F"];
+    icacls(&api.file("dir"), &closed);
+    std::fs::write(api.file("dir/inside"), b"secret").expect("write");
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+
+    std::fs::remove_dir_all(api.file("dir")).expect("remove");
+    std::fs::create_dir(api.file("dir")).expect("mkdir");
+    icacls(&api.file("dir"), &["/grant", "*S-1-1-0:(OI)(CI)F"]);
+    let given = std::process::Command::new("icacls")
+        .arg(api.file("dir"))
+        .args(["/setowner", "*S-1-5-32-546"])
+        .output()
+        .expect("icacls");
+    if !given.status.success() {
+        eprintln!("not looked at: only an administrator can give a directory away");
+        return;
+    }
+
+    let result = api.restored(&id, json!({})).await;
+
+    assert!(!api.file("dir/inside").exists(), "{result}");
+    assert_eq!(
+        result["kept"],
+        json!([{ "path": "dir", "reason": "belongs_to_another" }]),
+        "{result}"
+    );
+    assert_eq!(result["outcome"], "completed", "{result}");
+}
+
 /// What else there is about a file stays with the one that takes its place.
 #[cfg(windows)]
 #[tokio::test]

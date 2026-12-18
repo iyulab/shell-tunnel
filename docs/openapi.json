@@ -4583,7 +4583,8 @@
                         "not_in_checkpoint",
                         "holds_kept",
                         "parent_not_a_directory",
-                        "link_privilege"
+                        "link_privilege",
+                        "belongs_to_another"
                       ]
                     }
                   }

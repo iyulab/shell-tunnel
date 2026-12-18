@@ -4,15 +4,14 @@ use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 use super::beneath::{self, Seen};
-use super::store::LinkKind;
+use super::store::{Guard, LinkKind};
 use super::{SkipReason, Skipped};
 
 /// Something to be recorded.
 pub(super) enum Found {
     Dir {
         path: String,
-        location: PathBuf,
-        meta: Metadata,
+        guard: Guard,
     },
     File {
         path: String,
@@ -129,12 +128,19 @@ where
                     skip(path, SkipReason::UploadStaging);
                     continue;
                 }
-                let found = Found::Dir {
-                    path: path.clone(),
-                    location: location.clone(),
-                    meta,
+                // Who may enter it is part of what protects all it holds.
+                let Some(guard) = super::create::guard_of_dir(&meta, &location) else {
+                    skip(path, SkipReason::Unreadable);
+                    continue;
                 };
-                visit(found, skipped)?;
+                let listed_as = path.clone();
+                visit(
+                    Found::Dir {
+                        path: listed_as,
+                        guard,
+                    },
+                    skipped,
+                )?;
                 below.push((location, path));
             } else if kind.is_file() {
                 visit(

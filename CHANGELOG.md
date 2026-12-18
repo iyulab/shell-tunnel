@@ -3,6 +3,21 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## 0.37.2 — unreleased
+
+### Fixed
+
+- **A restore puts nothing into a directory that someone else can open again (security).** Where a
+  directory had been replaced by another account's, a restore by a server that cannot give it back
+  — any on Windows, one that is not root on Unix — put into it what had been in the closed one, and
+  its owner could let themselves in. Such a directory is now left alone with all it holds, and
+  listed in `kept` as `belongs_to_another`, a new reason. On Windows this takes a checkpoint made by
+  this version.
+- **A restore puts nothing into a directory it could not close (security).** It went on to fill one
+  whose permissions it had failed to set; what belongs in it is now in `failed` with it.
+- **A directory whose access list cannot be read is not taken for one that has not changed
+  (security)**, on Windows. It is not saved, and not filled.
+
 ## 0.37.1 — 2026-12-18
 
 ### Fixed

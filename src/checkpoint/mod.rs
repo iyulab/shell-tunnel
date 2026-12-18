@@ -262,6 +262,10 @@ pub enum KeptReason {
     ParentNotADirectory,
     /// Windows: a symbolic link, which this server's account may not make.
     LinkPrivilege,
+    /// A directory that is someone else's than when it was saved, and that this
+    /// server cannot give back: they could open what is put into it. This goes
+    /// for all it holds.
+    BelongsToAnother,
 }
 
 /// One path a restore leaves as it is.

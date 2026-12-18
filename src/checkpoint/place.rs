@@ -551,7 +551,8 @@ mod imp {
 
         pub(super) fn make_dir(&self, name: &str, guard: &Guard) -> Done {
             fs::create_dir(self.path.join(name))?;
-            self.take_back_dir(name, guard)
+            // Someone else's by now is not the one just made.
+            self.close_dir(name, guard, private::is_trusted)
         }
 
         pub(super) fn make_link(&self, name: &str, target: &str, kind: LinkKind) -> Done {
@@ -603,14 +604,20 @@ mod imp {
         }
 
         pub(super) fn take_back_dir(&self, name: &str, guard: &Guard) -> Done {
+            self.close_dir(name, guard, |owner| may_own(guard, owner))
+        }
+
+        fn close_dir(&self, name: &str, guard: &Guard, whose: impl Fn(&str) -> bool) -> Done {
             match guard.access.as_deref() {
                 None => Ok(()),
-                Some(access::INHERITED) => self.give_dir(name, access::INHERITED),
-                Some(_) => self.give_dir(name, &private::only_ours()?),
+                Some(access::INHERITED) => self.give_dir(name, access::INHERITED, whose),
+                Some(_) => self.give_dir(name, &private::only_ours()?, whose),
             }
         }
 
-        fn give_dir(&self, name: &str, access: &str) -> Done {
+        /// Only if it belongs to one of those `whose` accepts: anyone else could
+        /// take back what is set here.
+        fn give_dir(&self, name: &str, access: &str, whose: impl Fn(&str) -> bool) -> Done {
             let wanted = FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC;
             let directory = open(
                 &self.path.join(name),
@@ -621,12 +628,15 @@ mod imp {
             if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(FailedReason::Changed);
             }
+            if !whose(&private::owner_of(&directory)?) {
+                return Err(FailedReason::Changed);
+            }
             Ok(access::give(&directory, access)?)
         }
 
         pub(super) fn set_dir_guard(&self, name: &str, guard: &Guard) -> Done {
             match &guard.access {
-                Some(access) => self.give_dir(name, access),
+                Some(access) => self.give_dir(name, access, |owner| may_own(guard, owner)),
                 None => Ok(()),
             }
         }
@@ -635,6 +645,13 @@ mod imp {
             let left = open(&self.path.join(name), DELETE, FILE_SHARE_READ)?;
             Ok(dispose(&left)?)
         }
+    }
+
+    /// Whether `owner` is whom the directory belonged to when it was saved, or
+    /// one who could have been let in anyway.
+    fn may_own(guard: &Guard, owner: &str) -> bool {
+        let same = |saved: &str| saved == owner;
+        guard.owner_sid.as_deref().map_or(true, same) || private::is_trusted(owner)
     }
 
     /// Open what is at `location` itself, link or not.
