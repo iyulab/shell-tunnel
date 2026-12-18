@@ -5,8 +5,8 @@
 //! account than that writer would then copy a file from outside the folder into
 //! the store, and bring it back inside on a restore.
 
-use std::fs::File;
-use std::path::Path;
+use std::fs::{File, Metadata};
+use std::path::{Path, PathBuf};
 
 use super::SkipReason;
 
@@ -33,10 +33,41 @@ pub(super) fn final_path(file: &File) -> std::io::Result<std::path::PathBuf> {
     imp::final_path(file)
 }
 
-/// Whether `directory` is still reached from `root` through no link. Asked after
-/// listing it: names read through a swapped directory are not the folder's.
-pub(super) fn is_inside(root: &Path, directory: &Path) -> bool {
-    imp::is_inside(root, directory)
+/// What became of a name that was listed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Seen {
+    /// It is in the directory, and is what it was taken for.
+    Same,
+    /// It is in the directory, and is something else by now.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Replaced,
+    /// The directory has nothing by that name.
+    Gone,
+    /// It was reached through a link, so its name is not the folder's to tell.
+    #[cfg_attr(unix, allow(dead_code))]
+    Elsewhere,
+}
+
+/// A directory reached through no link, opened after it was listed. The names
+/// were read through its path, which may have led elsewhere for a moment; each
+/// is asked of this before anything is recorded under it.
+pub(super) struct Listed(imp::Listed);
+
+impl Listed {
+    /// `None` when `directory` is not reached from `root` without a link.
+    pub(super) fn open(root: &Path, directory: &Path) -> Option<Self> {
+        imp::Listed::open(root, directory).map(Self)
+    }
+
+    /// Whether what `meta` was read from, at `location`, is in here.
+    pub(super) fn check(&self, location: &Path, meta: &Metadata) -> std::io::Result<Seen> {
+        self.0.check(location, meta)
+    }
+
+    /// Where the link at `location`, in here, leads.
+    pub(super) fn read_link(&self, location: &Path) -> std::io::Result<PathBuf> {
+        self.0.read_link(location)
+    }
 }
 
 /// When a file last changed, as seconds and nanoseconds since the Unix epoch,
@@ -65,13 +96,16 @@ pub(super) fn is_junction(location: &Path) -> bool {
 
 #[cfg(unix)]
 mod imp {
-    use std::ffi::CString;
-    use std::fs::{File, OpenOptions};
+    use std::ffi::{CString, OsString};
+    use std::fs::{File, Metadata, OpenOptions};
     use std::io;
+    use std::mem::MaybeUninit;
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::path::{Component, Path};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Path, PathBuf};
+
+    use super::Seen;
 
     /// `Ok(None)` when a step of the path is now a link, or no longer the kind
     /// of thing it was.
@@ -80,8 +114,72 @@ mod imp {
         walk_down(root, location, libc::O_NONBLOCK)
     }
 
-    pub(super) fn is_inside(root: &Path, directory: &Path) -> bool {
-        matches!(walk_down(root, directory, libc::O_DIRECTORY), Ok(Some(_)))
+    pub(super) struct Listed(File);
+
+    impl Listed {
+        pub(super) fn open(root: &Path, directory: &Path) -> Option<Self> {
+            let held = walk_down(root, directory, libc::O_DIRECTORY);
+            held.ok().flatten().map(Self)
+        }
+
+        pub(super) fn check(&self, location: &Path, meta: &Metadata) -> io::Result<Seen> {
+            let name = last_name(location)?;
+            let mut found = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: the descriptor is open, the name NUL-terminated, and the
+            // buffer a `stat`.
+            let answer = unsafe {
+                libc::fstatat(
+                    self.0.as_raw_fd(),
+                    name.as_ptr(),
+                    found.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if answer != 0 {
+                let error = io::Error::last_os_error();
+                return match error.kind() {
+                    io::ErrorKind::NotFound => Ok(Seen::Gone),
+                    _ => Err(error),
+                };
+            }
+            // SAFETY: filled, as the call succeeded.
+            let found = unsafe { found.assume_init() };
+            // Their types differ between systems.
+            #[allow(clippy::unnecessary_cast)]
+            let same = (found.st_dev as u64, found.st_ino as u64) == (meta.dev(), meta.ino());
+            Ok(if same { Seen::Same } else { Seen::Replaced })
+        }
+
+        pub(super) fn read_link(&self, location: &Path) -> io::Result<PathBuf> {
+            let name = last_name(location)?;
+            let mut buffer = vec![0_u8; 256];
+            loop {
+                // SAFETY: the descriptor is open, the name NUL-terminated and
+                // the buffer as long as said.
+                let length = unsafe {
+                    libc::readlinkat(
+                        self.0.as_raw_fd(),
+                        name.as_ptr(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                    )
+                };
+                let Ok(length) = usize::try_from(length) else {
+                    return Err(io::Error::last_os_error());
+                };
+                if length < buffer.len() {
+                    buffer.truncate(length);
+                    return Ok(OsString::from_vec(buffer).into());
+                }
+                // Full, so it may have been cut short.
+                buffer.resize(buffer.len() * 2, 0);
+            }
+        }
+    }
+
+    fn last_name(location: &Path) -> io::Result<CString> {
+        let name = location.file_name().unwrap_or_default();
+        CString::new(name.as_bytes()).map_err(io::Error::other)
     }
 
     /// Open `location` one component at a time, each relative to the directory
@@ -129,7 +227,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsString;
-    use std::fs::{File, OpenOptions};
+    use std::fs::{File, Metadata, OpenOptions};
     use std::io;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -143,7 +241,42 @@ mod imp {
         FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, SECURITY_IDENTIFICATION,
     };
 
+    use super::Seen;
+
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    /// Nothing is held: a handle says where what it opened is, so asking each
+    /// entry is enough.
+    pub(super) struct Listed;
+
+    impl Listed {
+        pub(super) fn open(_root: &Path, directory: &Path) -> Option<Self> {
+            let found = directory.canonicalize().ok()?;
+            (found == directory).then_some(Self)
+        }
+
+        pub(super) fn check(&self, location: &Path, meta: &Metadata) -> io::Result<Seen> {
+            // A file is asked the same when it is opened to be read.
+            if meta.is_file() {
+                return Ok(Seen::Same);
+            }
+            let found = open_to_ask(location).and_then(|entry| final_path(&entry));
+            match found {
+                Ok(found) if found == location => Ok(Seen::Same),
+                Ok(_) => Ok(Seen::Elsewhere),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Seen::Gone),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub(super) fn read_link(&self, location: &Path) -> io::Result<PathBuf> {
+            let target = std::fs::read_link(location)?;
+            if final_path(&open_to_ask(location)?)? != location {
+                return Err(io::Error::other("the link is somewhere else"));
+            }
+            Ok(target)
+        }
+    }
 
     /// Open what is at `location` itself, link or not, only to ask about it.
     pub(super) fn open_to_ask(location: &Path) -> io::Result<File> {
@@ -222,12 +355,6 @@ mod imp {
             .open(location)
     }
 
-    pub(super) fn is_inside(_root: &Path, directory: &Path) -> bool {
-        directory
-            .canonicalize()
-            .is_ok_and(|found| found == directory)
-    }
-
     /// The path of what `file` holds, in the form `canonicalize` gives.
     pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
         let mut buffer = vec![0_u16; 512];
@@ -254,15 +381,94 @@ mod imp {
 
 #[cfg(not(any(unix, windows)))]
 mod imp {
-    use std::fs::File;
+    use std::fs::{File, Metadata};
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    use super::Seen;
+
+    pub(super) struct Listed;
+
+    impl Listed {
+        pub(super) fn open(_root: &Path, _directory: &Path) -> Option<Self> {
+            Some(Self)
+        }
+
+        pub(super) fn check(&self, _location: &Path, _meta: &Metadata) -> io::Result<Seen> {
+            Ok(Seen::Same)
+        }
+
+        pub(super) fn read_link(&self, location: &Path) -> io::Result<PathBuf> {
+            std::fs::read_link(location)
+        }
+    }
 
     pub(super) fn open(_root: &Path, location: &Path) -> io::Result<Option<File>> {
         File::open(location).map(Some)
     }
+}
 
-    pub(super) fn is_inside(_root: &Path, _directory: &Path) -> bool {
-        true
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(target: &Path, at: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).expect("symlink");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([at, target])
+                .output()
+                .expect("mklink");
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// A directory that was listed while it was a link and is itself again when
+    /// it is looked at, or the other way round: nothing of what the link led to
+    /// is told.
+    #[test]
+    fn names_listed_through_a_link_are_not_taken_for_the_folders_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canonicalize");
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        let at = root.join("sub");
+        std::fs::create_dir_all(&at).expect("mkdir");
+        std::fs::create_dir_all(outside.join("private")).expect("mkdir");
+        std::fs::create_dir(at.join("own")).expect("mkdir");
+        link(&base, &outside.join("leads"));
+        let listed = Listed::open(&root, &at).expect("inside");
+        let look = |name: &str| {
+            let location = at.join(name);
+            let meta = std::fs::symlink_metadata(&location).expect("meta");
+            listed.check(&location, &meta).expect("asked")
+        };
+        assert_eq!(look("own"), Seen::Same);
+
+        std::fs::rename(&at, root.join("aside")).expect("rename");
+        link(&outside, &at);
+
+        assert!(matches!(look("private"), Seen::Gone | Seen::Elsewhere));
+        assert!(matches!(look("leads"), Seen::Gone | Seen::Elsewhere));
+        assert!(listed.read_link(&at.join("leads")).is_err());
+        assert!(Listed::open(&root, &at).is_none());
+    }
+
+    #[test]
+    fn a_links_target_is_read_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonicalize");
+        // Around the length first asked for, where one read may be cut short.
+        for length in [1, 120, 180] {
+            let target = root.join("t".repeat(length));
+            std::fs::create_dir(&target).expect("mkdir");
+            let at = root.join(format!("link{length}"));
+            link(&target, &at);
+            let listed = Listed::open(&root, &root).expect("inside");
+            let read = listed.read_link(&at).expect("read");
+            assert_eq!(read, std::fs::read_link(&at).expect("read"));
+        }
     }
 }

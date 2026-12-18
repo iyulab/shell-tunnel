@@ -3,8 +3,9 @@
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
+use super::beneath::{self, Seen};
 use super::store::LinkKind;
-use super::{beneath, SkipReason, Skipped};
+use super::{SkipReason, Skipped};
 
 /// Something to be recorded.
 pub(super) enum Found {
@@ -55,13 +56,16 @@ where
         };
         // Swapped for a link while it was being listed: those names are not
         // the folder's.
-        if !prefix.is_empty() && !beneath::is_inside(root, &directory) {
+        let Some(listed) = beneath::Listed::open(root, &directory) else {
+            if prefix.is_empty() {
+                return Err(std::io::Error::other("the folder was moved").into());
+            }
             skipped.push(Skipped {
                 path: prefix,
                 reason: SkipReason::Unstable,
             });
             continue;
-        }
+        };
         entries.sort_by_key(|entry| entry.file_name());
 
         let mut below = Vec::new();
@@ -84,13 +88,28 @@ where
                 continue;
             }
             let location = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&location) else {
-                skip(path, SkipReason::Unreadable);
-                continue;
+            let seen = std::fs::symlink_metadata(&location)
+                .and_then(|meta| Ok((listed.check(&location, &meta)?, meta)));
+            let meta = match seen {
+                Ok((Seen::Same, meta)) => meta,
+                Ok((Seen::Replaced, _)) => {
+                    skip(path, SkipReason::Unstable);
+                    continue;
+                }
+                // Not in the folder, so there is nothing to say about it.
+                Ok((Seen::Gone, _)) => continue,
+                Ok((Seen::Elsewhere, _)) => {
+                    skip(prefix.clone(), SkipReason::Unstable);
+                    break;
+                }
+                Err(_) => {
+                    skip(path, SkipReason::Unreadable);
+                    continue;
+                }
             };
             let kind = meta.file_type();
             if kind.is_symlink() {
-                match std::fs::read_link(&location) {
+                match listed.read_link(&location) {
                     Ok(target) => match target.to_str() {
                         Some(target) => visit(
                             Found::Link {
