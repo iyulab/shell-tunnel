@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn a_filename_containing_two_dots_resolves() {
-        // Regression against the old `validate_working_dir` substring rule.
+        // Two dots are a step up only as a whole component.
         let (_dir, root) = root_with(&["my..file.txt"]);
         assert!(root.resolve_existing("my..file.txt").is_ok());
     }

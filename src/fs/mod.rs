@@ -2,7 +2,7 @@
 //!
 //! Placed at the crate root rather than under `security/` because the jail is
 //! not a check that sits beside file access — it is the only way file access
-//! happens. Filing it with the other validators would invite the reading that
+//! happens. Filing it with authentication and rate limiting would invite the reading that
 //! it can be bypassed.
 
 pub mod platform;

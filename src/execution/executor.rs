@@ -22,8 +22,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest timeout a caller may ask for.
 ///
 /// `docs/openapi.json` has declared `"maximum": 300` on `timeout_secs` since the
-/// route existed, and `security::validation::ValidationConfig` names the same
-/// figure — but nothing enforced either, so `timeout_secs: 999999999` was
+/// route existed, but nothing enforced it, so `timeout_secs: 999999999` was
 /// accepted and honoured. That is the published reference being false, which is
 /// the failure this repository has been bitten by repeatedly; the value here is
 /// the one the reference already promises rather than a new one invented to

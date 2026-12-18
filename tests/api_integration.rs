@@ -596,33 +596,6 @@ fn test_api_key_store_validation() {
     assert!(!store.is_valid("invalid-key"));
 }
 
-#[test]
-fn test_command_validator_basics() {
-    use shell_tunnel::security::{CommandValidator, ValidationConfig};
-
-    let validator = CommandValidator::new(ValidationConfig::default());
-
-    // Valid commands
-    assert!(validator.validate_command("ls -la").is_ok());
-    assert!(validator.validate_command("echo hello").is_ok());
-
-    // Invalid commands
-    assert!(validator.validate_command("").is_err());
-    assert!(validator.validate_command("   ").is_err());
-}
-
-#[test]
-fn test_dangerous_command_detection() {
-    use shell_tunnel::security::{CommandValidator, ValidationConfig};
-
-    let validator = CommandValidator::new(ValidationConfig::default());
-
-    // Dangerous patterns should be blocked
-    assert!(validator.validate_command("rm -rf /").is_err());
-    assert!(validator.validate_command(":(){ :|:& };:").is_err());
-    assert!(validator.validate_command("shutdown -h now").is_err());
-}
-
 // ============================================================================
 // CORS Tests
 // ============================================================================

@@ -1851,8 +1851,7 @@ authentication off, which is loopback-only and records no caller at all.
 called `/execute`" says almost nothing. A command that embeds a secret therefore
 puts that secret in the log; that is the trade an audit trail makes.
 
-Command *content* is not filtered. A `CommandValidator` primitive ships in the
-crate but no handler calls it: a token holding `exec` can run any command. The
+Command *content* is not filtered: a token holding `exec` can run any command. The
 capability token is the access control — withhold `exec` to deny execution.
 
 **Event kinds.** `kind` is one of:

@@ -21,7 +21,7 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   have. The folder is saved first, so a restore can itself be undone; what could not be saved is
   neither replaced nor removed, and is listed. `"dry_run": true` says what would change and
   changes nothing. It starts only when the server is doing nothing else (`409 not-quiescent`;
-  `"stop_processes": true` ends background processes), and meanwhile other requests answer
+  `"stop_processes": true` ends background processes, for a token that holds `exec`), and meanwhile other requests answer
   `503 restoring`. A capability of its own, `checkpoint.restore`, also in the `operator` preset.
 
 ### Changed
@@ -30,6 +30,14 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 
 - **Library (breaking).** `AppState` has a new field, `checkpoints`, `AuditEvent` has
   `checkpoint_id`, `dry_run`, `written` and `removed`, and the `api::handlers::api_info` handler takes the caller's capabilities.
+
+### Removed
+
+- **Library (breaking).** `security::validation` is gone, with `CommandValidator`,
+  `ValidationConfig`, `ValidationError`, `looks_like_injection` and `sanitize_for_display`. The
+  server never called any of it, so nothing about which commands it runs changes; withholding
+  `exec` is what keeps a token from running them. A host that filtered its own input with it can
+  take the module from 0.36.0.
 
 ## 0.36.0 — 2026-12-18
 

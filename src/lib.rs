@@ -96,10 +96,7 @@ pub use session::{Session, SessionContext, SessionId, SessionState, SessionStore
 pub use api::{AppState, ServerConfig};
 
 // Re-export security types
-pub use security::{
-    ApiKeyStore, AuthConfig, CapabilitySet, CommandValidator, RateLimiter, TokenRecord,
-    ValidationConfig,
-};
+pub use security::{ApiKeyStore, AuthConfig, CapabilitySet, RateLimiter, TokenRecord};
 
 // Re-export reachability types
 pub use relay::{RelayConfig, RelayState};
