@@ -76,10 +76,25 @@ impl Listed {
 pub(super) type Identity = (Option<(i64, i64)>, Option<u64>);
 
 /// What tells the file at `location` apart from its earlier self, beyond its
-/// size and modification time. Nothing when it cannot be asked.
+/// size and modification time, and who may do what with it. Nothing when it
+/// cannot be asked.
 #[cfg(windows)]
-pub(super) fn identity_at(location: &Path) -> Identity {
-    imp::open_to_ask(location).map_or((None, None), |file| imp::identity(&file))
+pub(super) fn identity_at(location: &Path) -> (Identity, Option<String>) {
+    match imp::open_to_ask_all(location) {
+        Ok(file) => (imp::identity(&file), super::access::of(&file).ok()),
+        Err(_) => {
+            let file = imp::open_to_ask(location);
+            (file.map_or((None, None), |f| imp::identity(&f)), None)
+        }
+    }
+}
+
+/// Who may do what with the directory at `location`.
+#[cfg(windows)]
+pub(super) fn access_at(location: &Path) -> Option<String> {
+    let directory = imp::open_to_ask_all(location).ok()?;
+    let here = imp::final_path(&directory).is_ok_and(|found| found == location);
+    here.then(|| super::access::of(&directory).ok()).flatten()
 }
 
 /// The same, of a file already open.
@@ -238,7 +253,7 @@ mod imp {
         FileAttributeTagInfo, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
         GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
         FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, SECURITY_IDENTIFICATION,
+        FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, READ_CONTROL, SECURITY_IDENTIFICATION,
     };
 
     use super::Seen;
@@ -280,8 +295,17 @@ mod imp {
 
     /// Open what is at `location` itself, link or not, only to ask about it.
     pub(super) fn open_to_ask(location: &Path) -> io::Result<File> {
+        open_for(location, FILE_READ_ATTRIBUTES)
+    }
+
+    /// The same, when it is also asked who may do what with it.
+    pub(super) fn open_to_ask_all(location: &Path) -> io::Result<File> {
+        open_for(location, FILE_READ_ATTRIBUTES | READ_CONTROL)
+    }
+
+    fn open_for(location: &Path, access: u32) -> io::Result<File> {
         OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(access)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(location)

@@ -11,6 +11,7 @@ use super::{SkipReason, Skipped};
 pub(super) enum Found {
     Dir {
         path: String,
+        location: PathBuf,
         meta: Metadata,
     },
     File {
@@ -130,6 +131,7 @@ where
                 }
                 let found = Found::Dir {
                     path: path.clone(),
+                    location: location.clone(),
                     meta,
                 };
                 visit(found, skipped)?;

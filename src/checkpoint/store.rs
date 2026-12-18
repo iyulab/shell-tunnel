@@ -51,9 +51,23 @@ pub(super) struct Stamp {
     pub file: Option<u64>,
 }
 
-/// Unix: the user and the group something belongs to. Not there in a record
-/// 0.37.0 wrote; what is brought back from one stays the server's account's.
+/// The user and the group something belongs to.
 pub(super) type Owner = (u32, u32);
+
+/// Who may do what with a file or directory, as far as the system has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Guard {
+    /// Unix: the permissions, without the set-id and sticky bits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// Unix. Not there in a record 0.37.0 wrote; what is brought back from one
+    /// stays the server's account's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
+    /// Windows: see `access`. Not there in a record 0.37.0 wrote either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+}
 
 /// One path in a checkpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,20 +75,14 @@ pub(super) type Owner = (u32, u32);
 pub(super) enum Entry {
     Dir {
         path: String,
-        /// Unix: who may do what, without the set-id and sticky bits.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        owner: Option<Owner>,
+        #[serde(flatten)]
+        guard: Guard,
     },
     File {
         path: String,
         stamp: Stamp,
-        /// As for a directory.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        owner: Option<Owner>,
+        #[serde(flatten)]
+        guard: Guard,
         /// The content, in order. One object today; a list so that a file can
         /// be stored in pieces without changing the layout.
         objects: Vec<String>,
@@ -101,13 +109,6 @@ impl Entry {
     pub(super) fn path(&self) -> &str {
         match self {
             Entry::Dir { path, .. } | Entry::File { path, .. } | Entry::Link { path, .. } => path,
-        }
-    }
-
-    pub(super) fn owner(&self) -> Option<Owner> {
-        match self {
-            Entry::Dir { owner, .. } | Entry::File { owner, .. } => *owner,
-            Entry::Link { .. } => None,
         }
     }
 

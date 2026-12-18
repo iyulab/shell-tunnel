@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use super::beneath;
-use super::store::{Entry, Held, Owner, Record, Stamp, FORMAT};
+use super::store::{Entry, Guard, Held, Record, Stamp, FORMAT};
 use super::walk::{walk, Found};
 use super::{Failure, FailureReason, Inner, Kind, Progress, SkipReason, Skipped, State, Summary};
 use crate::fs::sha256::Hasher;
@@ -133,8 +133,7 @@ enum Captured {
 /// A file whose content is stored.
 struct Kept {
     stamp: Stamp,
-    mode: Option<u32>,
-    owner: Option<Owner>,
+    guard: Guard,
     hash: String,
 }
 
@@ -239,10 +238,13 @@ impl<'a> Saving<'a> {
         let root = self.inner.root.clone();
         walk(&root, &mut skipped, |found, skipped| {
             match found {
-                Found::Dir { path, meta } => entries.push(Entry::Dir {
+                Found::Dir {
                     path,
-                    mode: mode_of(&meta),
-                    owner: owner_of(&meta),
+                    location,
+                    meta,
+                } => entries.push(Entry::Dir {
+                    path,
+                    guard: guard_of_dir(&meta, &location),
                 }),
                 Found::Link { path, target, kind } => {
                     entries.push(Entry::Link { path, target, kind })
@@ -285,8 +287,7 @@ impl<'a> Saving<'a> {
         Entry::File {
             path,
             stamp: kept.stamp,
-            mode: kept.mode,
-            owner: kept.owner,
+            guard: kept.guard,
             objects: vec![kept.hash],
         }
     }
@@ -332,11 +333,18 @@ impl<'a> Saving<'a> {
             return None;
         };
         #[cfg(windows)]
-        let now = stamp_of(meta, beneath::identity_at(location));
+        let (now, guard) = {
+            let (identity, access) = beneath::identity_at(location);
+            let guard = Guard {
+                access,
+                ..Guard::default()
+            };
+            (stamp_of(meta, identity), guard)
+        };
         #[cfg(not(windows))]
-        let now = {
+        let (now, guard) = {
             let _ = location;
-            stamp_of(meta)
+            (stamp_of(meta), guard_of(meta))
         };
         let settled = modified_ms(&now) + RACY_MS < i128::from(*taken);
         let [hash] = objects.as_slice() else {
@@ -346,8 +354,7 @@ impl<'a> Saving<'a> {
         let stored = self.inner.lock().shelf.objects.contains(hash);
         (now == *stamp && settled && within_limit && stored).then(|| Kept {
             stamp: now,
-            mode: mode_of(meta),
-            owner: owner_of(meta),
+            guard,
             hash: hash.clone(),
         })
     }
@@ -441,8 +448,7 @@ impl<'a> Saving<'a> {
         let hash = hasher.finish();
         let kept = Kept {
             stamp,
-            mode: mode_of(&after),
-            owner: owner_of(&after),
+            guard: guard_of_open(&after, &source),
             hash: hash.clone(),
         };
         if !self.storing || self.inner.lock().shelf.objects.contains(&hash) {
@@ -729,25 +735,44 @@ fn modified_ms(stamp: &Stamp) -> i128 {
 }
 
 #[cfg(unix)]
-fn mode_of(meta: &Metadata) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-    Some(meta.permissions().mode() & 0o777)
+fn guard_of(meta: &Metadata) -> Guard {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    Guard {
+        mode: Some(meta.permissions().mode() & 0o777),
+        owner: Some((meta.uid(), meta.gid())),
+        access: None,
+    }
 }
 
-#[cfg(not(unix))]
-fn mode_of(_meta: &Metadata) -> Option<u32> {
-    None
+#[cfg(not(any(unix, windows)))]
+fn guard_of(_meta: &Metadata) -> Guard {
+    Guard::default()
 }
 
-#[cfg(unix)]
-fn owner_of(meta: &Metadata) -> Option<Owner> {
-    use std::os::unix::fs::MetadataExt;
-    Some((meta.uid(), meta.gid()))
+#[cfg(windows)]
+fn guard_of_open(_meta: &Metadata, file: &fs::File) -> Guard {
+    Guard {
+        access: super::access::of(file).ok(),
+        ..Guard::default()
+    }
 }
 
-#[cfg(not(unix))]
-fn owner_of(_meta: &Metadata) -> Option<Owner> {
-    None
+#[cfg(not(windows))]
+fn guard_of_open(meta: &Metadata, _file: &fs::File) -> Guard {
+    guard_of(meta)
+}
+
+#[cfg(windows)]
+fn guard_of_dir(_meta: &Metadata, location: &Path) -> Guard {
+    Guard {
+        access: beneath::access_at(location),
+        ..Guard::default()
+    }
+}
+
+#[cfg(not(windows))]
+fn guard_of_dir(meta: &Metadata, _location: &Path) -> Guard {
+    guard_of(meta)
 }
 
 #[cfg(test)]

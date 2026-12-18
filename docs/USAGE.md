@@ -1450,10 +1450,11 @@ curl -s -H "Authorization: Bearer $KEY" \
 ```
 
 `written` and `removed` count files, directories and links; one that changes kind is in
-both. A file differs when its content or, on Unix, its permissions do (and for a server
-running as root, its owner or group) — a modification time alone is no difference, and is not brought back. A dry run's result is kept until
-the next one for that checkpoint or until the server stops; a restore's outlasts a
-restart. `kept` is what is left as it is:
+both. A file differs when its content does or who may open it: on Unix its permissions
+(and for a server running as root, its owner or group), on Windows its own access list. A
+modification time alone is no difference, and is not brought back. A dry run's result is
+kept until the next one for that checkpoint or until the server stops; a restore's
+outlasts a restart. `kept` is what is left as it is:
 
 | `reason` | The path |
 |---|---|
@@ -1505,15 +1506,22 @@ not the one that was saved, the group gets no more than everyone else has. A che
 server's account. With `paths`, the directories above what you name are left as they are,
 so check who can get into those first.
 
-**Windows: do not restore a folder that people who must not read each other's files can
-write to.** A replaced file keeps the access list of the file that is there now, and a new
-one takes the directory's, so a file that had a stricter one of its own can come back
-readable to more people.
+On Windows a file or directory gets back the access list it had of its own, before
+anything is put into it, and takes from its directory what that gives now. A replaced file
+keeps its read-only, hidden and system attributes and its creation time, but not alternate
+data streams, compression or encryption. From a checkpoint 0.37.0 took, a file that is
+missing gets only what its directory gives.
+
+**Windows: who owns a file is not recorded, and what is restored belongs to the server's
+account.** An owner can always change who has access. So do not restore a folder in which
+someone could have put a directory of their own in place of one they may not enter: it
+stays theirs, and they can let themselves in to what is restored into it.
 
 Links are recorded as links and not followed. Consistency is per file, not one instant
 of the whole folder: a caller that needs an instant stops its processes first. Of
-permissions, the Unix read, write and execute bits and the owner and group are recorded;
-access control lists, extended attributes and Windows file attributes are not.
+permissions, the Unix read, write and execute bits, owner and group are recorded, and on
+Windows the access list; the Windows owner, Unix access control lists, extended attributes
+and Windows file attributes are not.
 
 **Failure.** A checkpoint that ends `failed` carries `failure: {"reason","message"}`:
 `store_full` (it does not fit), `interrupted` (the server stopped before it finished),

@@ -18,6 +18,8 @@
 //! the oldest — but the most recent explicit one is never removed to make
 //! room, and nothing is removed for a checkpoint that would not fit anyway.
 
+#[cfg(windows)]
+mod access;
 mod beneath;
 mod create;
 mod place;

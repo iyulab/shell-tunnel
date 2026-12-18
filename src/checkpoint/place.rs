@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::store::{LinkKind, Owner};
+use super::store::{Guard, LinkKind};
 use super::FailedReason;
 use crate::fs::sha256::Hasher;
 
@@ -36,15 +36,14 @@ impl Parent {
         &self,
         name: &str,
         replacing: Option<&str>,
-        mode: Option<u32>,
-        owner: Option<Owner>,
+        guard: &Guard,
         fill: &mut dyn FnMut(&mut File) -> Done,
     ) -> Done {
-        self.held.put_file(name, replacing, mode, owner, fill)
+        self.held.put_file(name, replacing, guard, fill)
     }
 
-    pub(super) fn make_dir(&self, name: &str, owner: Option<Owner>) -> Done {
-        self.held.make_dir(name, owner)
+    pub(super) fn make_dir(&self, name: &str, guard: &Guard) -> Done {
+        self.held.make_dir(name, guard)
     }
 
     pub(super) fn make_link(&self, name: &str, target: &str, kind: LinkKind) -> Done {
@@ -68,14 +67,14 @@ impl Parent {
 
     /// Give a directory that stays back to whom it belonged, and close it to
     /// everyone else until it gets its mode: what goes into it next may be
-    /// protected by nothing but the directory. Nothing to do on Windows.
-    pub(super) fn take_back_dir(&self, name: &str, owner: Option<Owner>) -> Done {
-        self.held.take_back_dir(name, owner)
+    /// protected by nothing but the directory.
+    pub(super) fn take_back_dir(&self, name: &str, guard: &Guard) -> Done {
+        self.held.take_back_dir(name, guard)
     }
 
-    /// Set who may do what with a directory. Nothing to do on Windows.
-    pub(super) fn set_dir_mode(&self, name: &str, mode: u32, owner: Option<Owner>) -> Done {
-        self.held.set_dir_mode(name, mode, owner)
+    /// Set who may do what with a directory, once everything is in it.
+    pub(super) fn set_dir_guard(&self, name: &str, guard: &Guard) -> Done {
+        self.held.set_dir_guard(name, guard)
     }
 
     /// Remove what an interrupted restore left beside an entry.
@@ -138,7 +137,7 @@ mod imp {
 
     use super::{hash_of, part_name, Done};
     use crate::checkpoint::beneath;
-    use crate::checkpoint::store::{LinkKind, Owner};
+    use crate::checkpoint::store::{Guard, LinkKind};
     use crate::checkpoint::FailedReason;
 
     impl From<io::Error> for FailedReason {
@@ -252,12 +251,11 @@ mod imp {
             &self,
             name: &str,
             replacing: Option<&str>,
-            mode: Option<u32>,
-            owner: Option<Owner>,
+            guard: &Guard,
             fill: &mut dyn FnMut(&mut File) -> Done,
         ) -> Done {
             let mut part = self.open(&self.part, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
-            let result = self.fill_and_place(&mut part, name, replacing, mode, owner, fill);
+            let result = self.fill_and_place(&mut part, name, replacing, guard, fill);
             if result.is_err() {
                 let _ = self.unlink(&self.part, 0);
             }
@@ -269,8 +267,7 @@ mod imp {
             part: &mut File,
             name: &str,
             replacing: Option<&str>,
-            mode: Option<u32>,
-            owner: Option<Owner>,
+            guard: &Guard,
             fill: &mut dyn FnMut(&mut File) -> Done,
         ) -> Done {
             fill(part)?;
@@ -284,8 +281,8 @@ mod imp {
                     Ok(_) => return Err(FailedReason::Changed),
                 },
             }
-            give(part, owner);
-            set_mode(part, mode.unwrap_or(0o644), owner)?;
+            give(part, guard);
+            set_mode(part, guard)?;
             let (from, to) = (c_name(&self.part)?, c_name(name)?);
             let dir = self.dir.as_raw_fd();
             // SAFETY: the descriptor is open and both names NUL-terminated.
@@ -293,13 +290,13 @@ mod imp {
             Ok(())
         }
 
-        pub(super) fn make_dir(&self, name: &str, owner: Option<Owner>) -> Done {
+        pub(super) fn make_dir(&self, name: &str, guard: &Guard) -> Done {
             let c = c_name(name)?;
             // Closed to others until it has the mode it is meant to have.
             // SAFETY: the descriptor is open and the name NUL-terminated.
             checked(unsafe { libc::mkdirat(self.dir.as_raw_fd(), c.as_ptr(), 0o700) })?;
             let made = self.open(name, libc::O_RDONLY | libc::O_DIRECTORY)?;
-            give(&made, owner);
+            give(&made, guard);
             Ok(())
         }
 
@@ -353,16 +350,16 @@ mod imp {
             }
         }
 
-        pub(super) fn take_back_dir(&self, name: &str, owner: Option<Owner>) -> Done {
+        pub(super) fn take_back_dir(&self, name: &str, guard: &Guard) -> Done {
             let directory = self.open(name, libc::O_RDONLY | libc::O_DIRECTORY)?;
             // In this order: whoever owns it could open it again.
-            give(&directory, owner);
+            give(&directory, guard);
             Ok(directory.set_permissions(PermissionsExt::from_mode(0o700))?)
         }
 
-        pub(super) fn set_dir_mode(&self, name: &str, mode: u32, owner: Option<Owner>) -> Done {
+        pub(super) fn set_dir_guard(&self, name: &str, guard: &Guard) -> Done {
             let directory = self.open(name, libc::O_RDONLY | libc::O_DIRECTORY)?;
-            Ok(set_mode(&directory, mode, owner)?)
+            Ok(set_mode(&directory, guard)?)
         }
 
         pub(super) fn discard(&self, name: &str) -> Done {
@@ -374,8 +371,10 @@ mod imp {
     /// else: the owner of the directory, or of what took its place since, may
     /// not be one who could read it. Only root can, so a refusal is no failure;
     /// the group alone can also be given by one who is in it.
-    fn give(made: &File, owner: Option<Owner>) {
-        let Some((user, group)) = owner else { return };
+    fn give(made: &File, guard: &Guard) {
+        let Some((user, group)) = guard.owner else {
+            return;
+        };
         let made = made.as_raw_fd();
         // SAFETY: the descriptor is open; `MAX` leaves the user as it is.
         unsafe {
@@ -385,9 +384,12 @@ mod imp {
         }
     }
 
-    fn set_mode(made: &File, mode: u32, owner: Option<Owner>) -> io::Result<()> {
+    fn set_mode(made: &File, guard: &Guard) -> io::Result<()> {
+        let Some(mode) = guard.mode else {
+            return Ok(());
+        };
         let group = made.metadata()?.gid();
-        let mode = mode_under(mode, owner.map(|(_, group)| group), group);
+        let mode = mode_under(mode, guard.owner.map(|(_, group)| group), group);
         made.set_permissions(PermissionsExt::from_mode(mode))
     }
 
@@ -413,20 +415,23 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileDispositionInfoEx, MoveFileExW, ReplaceFileW,
-        SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, SECURITY_IDENTIFICATION,
+        FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
+        FileRenameInfoEx, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_ARCHIVE,
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+        FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, SECURITY_IDENTIFICATION, WRITE_DAC,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     use super::{hash_of, part_name, Done};
-    use crate::checkpoint::beneath;
-    use crate::checkpoint::store::{LinkKind, Owner};
+    use crate::checkpoint::store::{Guard, LinkKind};
     use crate::checkpoint::FailedReason;
+    use crate::checkpoint::{access, beneath, private};
 
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -497,30 +502,39 @@ mod imp {
             &self,
             name: &str,
             replacing: Option<&str>,
-            _mode: Option<u32>,
-            _owner: Option<Owner>,
+            guard: &Guard,
             fill: &mut dyn FnMut(&mut File) -> Done,
         ) -> Done {
             let mut part = OpenOptions::new()
                 .write(true)
+                .access_mode(GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC)
                 .create_new(true)
                 .share_mode(0)
                 .open(&self.part)?;
-            let filled = fill(&mut part);
-            drop(part);
-            let result = filled.and_then(|()| match replacing {
-                Some(hash) => self.replace(name, hash),
-                None => Ok(patiently(|| move_new(&self.part, &self.path.join(name)))?),
-            });
+            let result = self.fill_and_place(&mut part, name, replacing, guard, fill);
             if result.is_err() {
-                let _ = fs::remove_file(&self.part);
+                let _ = dispose(&part);
             }
             result
         }
 
-        /// The file that is there keeps its access list and attributes.
-        fn replace(&self, name: &str, hash: &str) -> Done {
+        fn fill_and_place(
+            &self,
+            part: &mut File,
+            name: &str,
+            replacing: Option<&str>,
+            guard: &Guard,
+            fill: &mut dyn FnMut(&mut File) -> Done,
+        ) -> Done {
+            // Before there is anything in it to read.
+            if let Some(access) = &guard.access {
+                access::give(part, access)?;
+            }
+            fill(part)?;
             let location = self.path.join(name);
+            let Some(hash) = replacing else {
+                return Ok(patiently(|| take_place(part, &location, false))?);
+            };
             // Held without sharing it for writing until the step is done, so
             // what was read is what is replaced.
             let mut there =
@@ -528,19 +542,16 @@ mod imp {
             if hash_of(&mut there)? != hash {
                 return Err(FailedReason::Changed);
             }
-            let permissions = there.metadata()?.permissions();
-            if permissions.readonly() {
-                set_readonly(&location, false)?;
+            if guard.access.is_none() {
+                access::give(part, &access::of(&there)?)?;
             }
-            let replaced = patiently(|| swap(&location, &self.part));
-            if permissions.readonly() {
-                let _ = set_readonly(&location, true);
-            }
-            Ok(replaced?)
+            look_like(part, &there.metadata()?)?;
+            Ok(patiently(|| take_place(part, &location, true))?)
         }
 
-        pub(super) fn make_dir(&self, name: &str, _owner: Option<Owner>) -> Done {
-            Ok(fs::create_dir(self.path.join(name))?)
+        pub(super) fn make_dir(&self, name: &str, guard: &Guard) -> Done {
+            fs::create_dir(self.path.join(name))?;
+            self.take_back_dir(name, guard)
         }
 
         pub(super) fn make_link(&self, name: &str, target: &str, kind: LinkKind) -> Done {
@@ -591,12 +602,33 @@ mod imp {
             Ok(dispose(&directory)?)
         }
 
-        pub(super) fn take_back_dir(&self, _name: &str, _owner: Option<Owner>) -> Done {
-            Ok(())
+        pub(super) fn take_back_dir(&self, name: &str, guard: &Guard) -> Done {
+            match guard.access.as_deref() {
+                None => Ok(()),
+                Some(access::INHERITED) => self.give_dir(name, access::INHERITED),
+                Some(_) => self.give_dir(name, &private::only_ours()?),
+            }
         }
 
-        pub(super) fn set_dir_mode(&self, _name: &str, _mode: u32, _: Option<Owner>) -> Done {
-            Ok(())
+        fn give_dir(&self, name: &str, access: &str) -> Done {
+            let wanted = FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC;
+            let directory = open(
+                &self.path.join(name),
+                wanted,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+            )?;
+            let meta = directory.metadata()?;
+            if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(FailedReason::Changed);
+            }
+            Ok(access::give(&directory, access)?)
+        }
+
+        pub(super) fn set_dir_guard(&self, name: &str, guard: &Guard) -> Done {
+            match &guard.access {
+                Some(access) => self.give_dir(name, access),
+                None => Ok(()),
+            }
         }
 
         pub(super) fn discard(&self, name: &str) -> Done {
@@ -656,10 +688,6 @@ mod imp {
         step()
     }
 
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain([0]).collect()
-    }
-
     fn checked(answer: i32) -> io::Result<()> {
         if answer == 0 {
             Err(io::Error::last_os_error())
@@ -668,32 +696,81 @@ mod imp {
         }
     }
 
-    /// Fails when there is something at `to`.
-    fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-        // SAFETY: both strings are NUL-terminated and outlive the call.
-        checked(unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) })
+    /// Give `part` the attributes of what it takes the place of, and the time
+    /// that was made.
+    fn look_like(part: &File, there: &fs::Metadata) -> io::Result<()> {
+        let carried = FILE_ATTRIBUTE_READONLY
+            | FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_SYSTEM
+            | FILE_ATTRIBUTE_ARCHIVE
+            | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        let attributes = match there.file_attributes() & carried {
+            // Zero would mean to leave them as they are.
+            0 => FILE_ATTRIBUTE_NORMAL,
+            some => some,
+        };
+        let info = FILE_BASIC_INFO {
+            CreationTime: there.creation_time() as i64,
+            FileAttributes: attributes,
+            ..FILE_BASIC_INFO::default()
+        };
+        // SAFETY: the handle is open, and the buffer is the structure the
+        // class stands for.
+        checked(unsafe {
+            SetFileInformationByHandle(
+                part.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::addr_of!(info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        })
     }
 
-    pub(super) fn swap(there: &Path, replacement: &Path) -> io::Result<()> {
-        // SAFETY: both strings are NUL-terminated and outlive the call; the
-        // pointers left null are optional.
-        let swapped = checked(unsafe {
-            ReplaceFileW(
-                wide(there).as_ptr(),
-                wide(replacement).as_ptr(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        });
-        match swapped {
-            // It can give up half way, with the old file already gone.
-            Err(_) if fs::symlink_metadata(there).is_err() && replacement.exists() => {
-                move_new(replacement, there)
+    /// Rename what `part` holds to `to`: in one step in place of the file that
+    /// is there, or only if nothing is. A link there is replaced itself.
+    pub(super) fn take_place(part: &File, to: &Path, replace: bool) -> io::Result<()> {
+        match rename(part, FileRenameInfoEx, to, replace) {
+            // A filesystem, or a Windows, that does not know this way.
+            Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 87)) => {
+                if replace && fs::symlink_metadata(to)?.permissions().readonly() {
+                    set_readonly(to, false)?;
+                }
+                rename(part, FileRenameInfo, to, replace)
             }
             other => other,
         }
+    }
+
+    fn rename(
+        part: &File,
+        class: FILE_INFO_BY_HANDLE_CLASS,
+        to: &Path,
+        replace: bool,
+    ) -> io::Result<()> {
+        const REPLACE_IF_EXISTS: u32 = 0x1;
+        const POSIX_SEMANTICS: u32 = 0x2;
+        const IGNORE_READONLY_ATTRIBUTE: u32 = 0x40;
+        let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+        let bytes = name.len() * 2;
+        let at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        // As large as the structure with the name in it and a NUL after it.
+        let size = (at + bytes + 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
+        let mut buffer = vec![0_u64; size.div_ceil(8)];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: the buffer is zeroed, aligned for the structure and long
+        // enough for it and the name; the handle is open.
+        checked(unsafe {
+            if class == FileRenameInfoEx {
+                let replacing = REPLACE_IF_EXISTS | IGNORE_READONLY_ATTRIBUTE;
+                (*info).Anonymous.Flags = POSIX_SEMANTICS | if replace { replacing } else { 0 };
+            } else {
+                (*info).Anonymous.ReplaceIfExists = replace;
+            }
+            (*info).FileNameLength = bytes as u32;
+            let start = info.cast::<u8>().add(at).cast::<u16>();
+            std::ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
+            SetFileInformationByHandle(part.as_raw_handle(), class, info.cast(), size as u32)
+        })
     }
 
     pub(super) fn set_readonly(location: &Path, readonly: bool) -> io::Result<()> {
@@ -797,7 +874,7 @@ mod imp {
     use std::path::Path;
 
     use super::Done;
-    use crate::checkpoint::store::{LinkKind, Owner};
+    use crate::checkpoint::store::{Guard, LinkKind};
     use crate::checkpoint::FailedReason;
 
     impl From<io::Error> for FailedReason {
@@ -818,13 +895,12 @@ mod imp {
             &self,
             _: &str,
             _: Option<&str>,
-            _: Option<u32>,
-            _: Option<Owner>,
+            _: &Guard,
             _: &mut dyn FnMut(&mut File) -> Done,
         ) -> Done {
             match *self {}
         }
-        pub(super) fn make_dir(&self, _: &str, _: Option<Owner>) -> Done {
+        pub(super) fn make_dir(&self, _: &str, _: &Guard) -> Done {
             match *self {}
         }
         pub(super) fn make_link(&self, _: &str, _: &str, _: LinkKind) -> Done {
@@ -839,10 +915,10 @@ mod imp {
         pub(super) fn remove_dir(&self, _: &str) -> Done {
             match *self {}
         }
-        pub(super) fn take_back_dir(&self, _: &str, _: Option<Owner>) -> Done {
+        pub(super) fn take_back_dir(&self, _: &str, _: &Guard) -> Done {
             match *self {}
         }
-        pub(super) fn set_dir_mode(&self, _: &str, _: u32, _: Option<Owner>) -> Done {
+        pub(super) fn set_dir_guard(&self, _: &str, _: &Guard) -> Done {
             match *self {}
         }
         pub(super) fn discard(&self, _: &str) -> Done {
@@ -902,7 +978,11 @@ mod tests {
 
     fn put(parent: &Parent, name: &str, replacing: Option<&[u8]>, content: &[u8]) -> Done {
         let replacing = replacing.map(hash);
-        parent.put_file(name, replacing.as_deref(), Some(0o640), None, &mut |file| {
+        let guard = Guard {
+            mode: Some(0o640),
+            ..Guard::default()
+        };
+        parent.put_file(name, replacing.as_deref(), &guard, &mut |file| {
             Ok(file.write_all(content)?)
         })
     }
@@ -954,7 +1034,10 @@ mod tests {
             parent.remove_file("f", &hash(b"saved")),
             Err(FailedReason::Changed)
         );
-        assert_eq!(parent.make_dir("f", None), Err(FailedReason::Changed));
+        assert_eq!(
+            parent.make_dir("f", &Guard::default()),
+            Err(FailedReason::Changed)
+        );
         drop(parent);
         assert_eq!(fs::read(&file).expect("read"), b"written since");
         assert_eq!(fx.names(&fx.root().join("sub")), ["f"]);
@@ -979,8 +1062,21 @@ mod tests {
             .permissions()
             .readonly());
         imp::set_readonly(&sub.join("f"), false).expect("the link itself");
-        assert!(imp::swap(&sub.join("f"), &sub.join("part")).is_err());
+        let part = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let rights = windows_sys::Win32::Storage::FileSystem::DELETE;
+            let mut options = fs::OpenOptions::new();
+            options.access_mode(rights).open(sub.join("part"))
+        };
+        let part = part.expect("open");
+        assert!(imp::take_place(&part, &sub.join("f"), false).is_err());
+        imp::take_place(&part, &sub.join("f"), true).expect("the link itself");
+        drop(part);
 
+        assert_eq!(fs::read(sub.join("f")).expect("read"), b"restored");
+        assert!(!fs::symlink_metadata(sub.join("f"))
+            .expect("meta")
+            .is_symlink());
         assert_eq!(fs::read(&victim).expect("read"), b"not ours");
         assert_eq!(fx.names(&fx.outside()), ["victim"]);
     }
@@ -991,7 +1087,7 @@ mod tests {
         let file = fx.root().join("sub/f");
         fs::write(&file, b"old").expect("write");
         let parent = fx.hold();
-        let result = parent.put_file("f", Some(&hash(b"old")), None, None, &mut |part| {
+        let result = parent.put_file("f", Some(&hash(b"old")), &Guard::default(), &mut |part| {
             part.write_all(b"half")?;
             Err(FailedReason::Damaged)
         });
@@ -1005,7 +1101,7 @@ mod tests {
     fn a_directory_goes_only_when_it_is_empty() {
         let fx = Folder::new();
         let parent = fx.hold();
-        parent.make_dir("d", None).expect("make");
+        parent.make_dir("d", &Guard::default()).expect("make");
         let inside = fx.root().join("sub/d/new");
         fs::write(&inside, b"x").expect("write");
         assert_eq!(parent.remove_dir("d"), Err(FailedReason::NotEmpty));
@@ -1061,7 +1157,7 @@ mod tests {
         }
 
         put(&parent, "new", None, b"x").expect("put");
-        parent.make_dir("d", None).expect("mkdir");
+        parent.make_dir("d", &Guard::default()).expect("mkdir");
         assert_eq!(
             parent.remove_file("f", &hash(b"old")),
             Err(FailedReason::Changed)

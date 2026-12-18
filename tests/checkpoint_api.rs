@@ -1061,6 +1061,114 @@ fn records_left(api: &Api) -> bool {
         })
 }
 
+/// What `icacls` says of a path.
+#[cfg(windows)]
+fn access(path: &std::path::Path) -> String {
+    let said = std::process::Command::new("icacls")
+        .arg(path)
+        .output()
+        .expect("icacls");
+    assert!(said.status.success(), "{said:?}");
+    String::from_utf8_lossy(&said.stdout).into_owned()
+}
+
+#[cfg(windows)]
+fn icacls(path: &std::path::Path, args: &[&str]) {
+    let done = std::process::Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .expect("icacls");
+    assert!(done.status.success(), "{done:?}");
+}
+
+/// A file closed to others is not opened to them by being deleted, replaced or
+/// given other permissions before a restore, nor by someone putting their own
+/// directory where a closed one was.
+#[cfg(windows)]
+#[tokio::test]
+async fn who_may_open_what_is_as_it_was_after_a_restore() {
+    // The owner, the system and nobody else.
+    let closed = ["/inheritance:r", "/grant", "*S-1-3-4:F", "*S-1-5-18:F"];
+    let closed_dir = [
+        "/inheritance:r",
+        "/grant",
+        "*S-1-3-4:(OI)(CI)F",
+        "*S-1-5-18:(OI)(CI)F",
+    ];
+    let api = Api::new();
+    std::fs::create_dir(api.file("dir")).expect("mkdir");
+    icacls(&api.file("dir"), &closed_dir);
+    for name in ["gone", "replaced", "opened", "open", "dir/inside"] {
+        std::fs::write(api.file(name), name).expect("write");
+    }
+    for name in ["gone", "replaced", "opened"] {
+        icacls(&api.file(name), &closed);
+    }
+    let names = ["gone", "replaced", "opened", "open", "dir", "dir/inside"];
+    let look = || names.map(|name| access(&api.file(name)));
+    let before = look();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+
+    for name in ["gone", "replaced", "open"] {
+        std::fs::remove_file(api.file(name)).expect("remove");
+    }
+    std::fs::write(api.file("replaced"), b"someone else's").expect("write");
+    icacls(&api.file("opened"), &["/reset"]);
+    std::fs::remove_dir_all(api.file("dir")).expect("remove");
+    std::fs::create_dir(api.file("dir")).expect("mkdir");
+    icacls(&api.file("dir"), &["/grant", "*S-1-1-0:(OI)(CI)F"]);
+
+    let result = api.restored(&id, json!({})).await;
+
+    assert_eq!(result["outcome"], "completed", "{result}");
+    assert_eq!(look(), before);
+    for name in ["gone", "replaced", "opened", "open", "dir/inside"] {
+        let content = std::fs::read(api.file(name)).expect("read");
+        assert_eq!(content, name.as_bytes(), "{name}");
+    }
+    let again = api.restored(&id, json!({"dry_run": true})).await;
+    assert_eq!(
+        (&again["written"], &again["removed"]),
+        (&json!(0), &json!(0))
+    );
+
+    // Given to the folder and only passed on, so nothing about any one file.
+    icacls(&api.file(""), &["/grant", "*S-1-5-32-546:(OI)(CI)R"]);
+    let again = api.restored(&id, json!({"dry_run": true})).await;
+    assert_eq!(again["written"], 0, "{again}");
+}
+
+/// What else there is about a file stays with the one that takes its place.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_replaced_file_keeps_its_attributes_and_when_it_was_made() {
+    use std::os::windows::fs::MetadataExt;
+    let api = Api::new();
+    let path = api.file("file");
+    let made = std::fs::metadata(&path).expect("meta").creation_time();
+    let id = api.created().await["id"].as_str().expect("id").to_string();
+    std::fs::write(&path, b"edited").expect("write");
+    let hidden = std::process::Command::new("attrib")
+        .args(["+h", "+r"])
+        .arg(&path)
+        .status()
+        .expect("attrib");
+    assert!(hidden.success());
+
+    let result = api.restored(&id, json!({})).await;
+
+    assert_eq!(result["outcome"], "completed", "{result}");
+    assert_eq!(std::fs::read(&path).expect("read"), CONTENT);
+    let meta = std::fs::metadata(&path).expect("meta");
+    assert_eq!(meta.file_attributes() & 0x3, 0x3, "read-only and hidden");
+    assert_eq!(meta.creation_time(), made);
+    let mut permissions = meta.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&path, permissions).expect("so that it can go");
+}
+
 /// Whom to give a restored file to is only known from the checkpoint: whoever
 /// owns the directory by then, or a file put in its place, may be someone who
 /// could not read it. Giving it away takes root, so what is checked here is

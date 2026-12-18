@@ -30,6 +30,13 @@ pub(super) fn restrict(dir: &Path) -> io::Result<()> {
     imp::restrict(dir)
 }
 
+/// The access that lets only this account, the system and the administrators
+/// in, in the notation `access` uses.
+#[cfg(windows)]
+pub(super) fn only_ours() -> io::Result<String> {
+    imp::only_ours()
+}
+
 /// How a file in the store is opened.
 pub(super) fn file() -> OpenOptions {
     let mut options = OpenOptions::new();
@@ -125,13 +132,17 @@ mod imp {
         fs::create_dir_all(path)
     }
 
-    pub(super) fn restrict(dir: &Path) -> io::Result<()> {
+    pub(super) fn only_ours() -> io::Result<String> {
         // Protected (`P`): nothing is inherited. Full access, inherited by
-        // files and directories, to this account, the system and the
-        // administrators.
+        // files and directories.
         let account = this_account()?;
-        let access = format!("D:P(A;OICI;FA;;;{account})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-        let access = wide(OsStr::new(&access));
+        Ok(format!(
+            "D:P(A;OICI;FA;;;{account})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        ))
+    }
+
+    pub(super) fn restrict(dir: &Path) -> io::Result<()> {
+        let access = wide(OsStr::new(&only_ours()?));
         let path = wide(dir.as_os_str());
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: both strings are NUL-terminated and outlive the calls; the

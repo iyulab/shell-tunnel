@@ -12,7 +12,7 @@ use std::fs::File;
 use std::path::Path;
 
 use super::place::{self, Parent};
-use super::store::{Entry, LinkKind, Record, Store};
+use super::store::{Entry, Guard, LinkKind, Record, Store};
 use super::walk::{walk, Found};
 use super::{
     create, Failed, FailedReason, Inner, Kept, KeptReason, Outcome, Progress, Restore, Restoring,
@@ -209,17 +209,15 @@ fn apply(inner: &Inner, plan: &Plan<'_>, now: &[Entry], result: &mut Restore) {
     let mut dirs: Vec<&Entry> = plan.remove.iter().chain(kept_dirs).copied().collect();
     dirs.sort_by_key(|entry| entry.path());
     for entry in dirs {
-        if let Entry::Dir {
-            path,
-            mode: Some(mode),
-            owner,
-        } = entry
-        {
+        if let Entry::Dir { path, guard } = entry {
+            let Some(mode) = guard.mode else { continue };
             if mode & 0o700 != 0o700 {
+                let open = Guard {
+                    mode: Some(mode | 0o700),
+                    ..guard.clone()
+                };
                 // What this would have made possible fails by itself.
-                let _ = hand.at(path, |parent, name| {
-                    parent.set_dir_mode(name, mode | 0o700, *owner)
-                });
+                let _ = hand.at(path, |parent, name| parent.set_dir_guard(name, &open));
             }
         }
     }
@@ -240,29 +238,22 @@ fn apply(inner: &Inner, plan: &Plan<'_>, now: &[Entry], result: &mut Restore) {
         }
     }
 
-    let mut modes = Vec::new();
+    let mut guards = Vec::new();
     for entry in &plan.write {
         let there = staying.get(entry.path()).copied();
         let written = hand.at(entry.path(), |parent, name| match entry {
-            Entry::Dir { owner, .. } if there.is_some() => parent.take_back_dir(name, *owner),
-            Entry::Dir { owner, .. } => parent.make_dir(name, *owner),
+            Entry::Dir { guard, .. } if there.is_some() => parent.take_back_dir(name, guard),
+            Entry::Dir { guard, .. } => parent.make_dir(name, guard),
             Entry::Link { target, kind, .. } => parent.make_link(name, target, *kind),
-            Entry::File {
-                mode,
-                owner,
-                objects,
-                ..
-            } => {
+            Entry::File { guard, objects, .. } => {
                 let replacing = there.map(only_object).transpose()?;
-                parent.put_file(name, replacing, *mode, *owner, &mut |file| {
+                parent.put_file(name, replacing, guard, &mut |file| {
                     fill(&inner.store, objects, file)
                 })
             }
         });
         match (written, entry) {
-            (Ok(()), Entry::Dir { mode, owner, .. }) => {
-                modes.push((entry.path(), *mode, *owner));
-            }
+            (Ok(()), Entry::Dir { guard, .. }) => guards.push((entry.path(), guard)),
             (Ok(()), _) => result.written += 1,
             (Err(reason), _) => {
                 // Why it could not make way says more than that it did not.
@@ -273,11 +264,8 @@ fn apply(inner: &Inner, plan: &Plan<'_>, now: &[Entry], result: &mut Restore) {
 
     // Last, and from the inside out: one that may not be written to could not
     // have been filled.
-    for (path, mode, owner) in modes.into_iter().rev() {
-        let set = match mode {
-            Some(mode) => hand.at(path, |parent, name| parent.set_dir_mode(name, mode, owner)),
-            None => Ok(()),
-        };
+    for (path, guard) in guards.into_iter().rev() {
+        let set = hand.at(path, |parent, name| parent.set_dir_guard(name, guard));
         match set {
             Ok(()) => result.written += 1,
             Err(reason) => {
@@ -501,26 +489,18 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 /// Whether a path already is what the checkpoint says. When a file was last
 /// changed is not part of it.
 fn same(now: &Entry, target: &Entry, able: Able) -> bool {
-    let owned_alike = match (now.owner(), target.owner()) {
-        (Some(a), Some(b)) if able.owners => a == b,
-        _ => true,
-    };
-    owned_alike && same_but_for_owner(now, target)
-}
-
-fn same_but_for_owner(now: &Entry, target: &Entry) -> bool {
     match (now, target) {
-        (Entry::Dir { mode: a, .. }, Entry::Dir { mode: b, .. }) => a == b,
+        (Entry::Dir { guard: a, .. }, Entry::Dir { guard: b, .. }) => guarded_alike(a, b, able),
         (
             Entry::File {
-                mode: a,
+                guard: a,
                 objects: held,
                 ..
             },
             Entry::File {
-                mode: b, objects, ..
+                guard: b, objects, ..
             },
-        ) => a == b && held == objects,
+        ) => guarded_alike(a, b, able) && held == objects,
         (
             Entry::Link {
                 target: a, kind: x, ..
@@ -531,6 +511,16 @@ fn same_but_for_owner(now: &Entry, target: &Entry) -> bool {
         ) => a == b && x == y,
         _ => false,
     }
+}
+
+/// What one of them does not say is no difference.
+fn guarded_alike(now: &Guard, target: &Guard, able: Able) -> bool {
+    fn alike<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+        a.is_none() || b.is_none() || a == b
+    }
+    now.mode == target.mode
+        && (!able.owners || alike(&now.owner, &target.owner))
+        && alike(&now.access, &target.access)
 }
 
 /// Whether what is there has to be removed first: a file is replaced in one
@@ -548,11 +538,17 @@ mod tests {
     use super::super::SkipReason;
     use super::*;
 
+    fn mode(mode: u32) -> Guard {
+        Guard {
+            mode: Some(mode),
+            ..Guard::default()
+        }
+    }
+
     fn dir(path: &str) -> Entry {
         Entry::Dir {
             path: path.to_string(),
-            mode: Some(0o755),
-            owner: None,
+            guard: mode(0o755),
         }
     }
 
@@ -565,8 +561,7 @@ mod tests {
                 changed: None,
                 file: None,
             },
-            mode: Some(0o644),
-            owner: None,
+            guard: mode(0o644),
             objects: vec![content.to_string()],
         }
     }
@@ -649,8 +644,7 @@ mod tests {
     fn permissions_count_as_a_difference() {
         let closed = Entry::Dir {
             path: "d".to_string(),
-            mode: Some(0o700),
-            owner: None,
+            guard: mode(0o700),
         };
         assert_eq!(
             plan(&[dir("d")], &[], &[closed], &[], None),
@@ -665,8 +659,10 @@ mod tests {
         let of = |user| {
             [Entry::Dir {
                 path: "d".to_string(),
-                mode: Some(0o700),
-                owner: Some((user, user)),
+                guard: Guard {
+                    owner: Some((user, user)),
+                    ..mode(0o700)
+                },
             }]
         };
         let (now, target) = (of(1), of(2));

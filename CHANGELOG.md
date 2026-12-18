@@ -17,11 +17,13 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   not have them, and what comes back from it belongs to the server's account: take a new one.
 - **A restored file or directory whose group could not be given back is not opened to the group it
   got instead**, on Unix with a server that is not root.
-
-### Documentation
-
-- `docs/USAGE.md` §3.5 says in which folders not to use a restore on Windows, where a restored file
-  does not get back an access list of its own.
+- **A restored file or directory keeps its own access list on Windows (security).** 0.37.0 gave a
+  file that was missing only what its directory gives, and one that was replaced the list of
+  whatever was there, so a file closed to others could come back open to them — whichever account
+  the server ran as. The list is now recorded, counts as a difference, and is set before any
+  content is written. A replaced file no longer keeps its alternate data streams, compression or
+  encryption. Who owns a file is still not recorded on Windows; `docs/USAGE.md` §3.5 says in which
+  folders not to use a restore for that reason.
 
 ## 0.37.0 — 2026-12-18
 
