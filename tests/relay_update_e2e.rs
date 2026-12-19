@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+#[path = "common/port.rs"]
+mod port;
+
 const BIN: &str = env!("CARGO_BIN_EXE_shell-tunnel");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXE_NAME: &str = if cfg!(windows) {
@@ -41,14 +44,12 @@ impl Drop for Killed {
 
 /// A port from a window no other test binary hands out from.
 fn reserved_port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(23_000);
-    loop {
-        let port = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert!(port < 23_500, "no free port in the window");
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    port::free_in(23_000..23_500)
+}
+
+/// `ETXTBSY`, which the standard library names only from 1.83 on.
+fn is_text_busy(e: &std::io::Error) -> bool {
+    cfg!(unix) && e.raw_os_error() == Some(26)
 }
 
 fn asset() -> String {
@@ -219,7 +220,19 @@ impl Device {
         if pretend {
             cmd.env("SHELL_TUNNEL_UPDATE_PRETEND_VERSION", "0.0.1");
         }
-        Killed(cmd.spawn().expect("device should start"))
+        // The executable was written a moment ago. Linux refuses to run a file
+        // that is still open for writing, and a process another test is
+        // starting holds a copy of that descriptor until its `exec`.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match cmd.spawn() {
+                Ok(child) => return Killed(child),
+                Err(e) if is_text_busy(&e) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("device should start: {e}"),
+            }
+        }
     }
 
     /// The `kind` of every audit event so far, in order.

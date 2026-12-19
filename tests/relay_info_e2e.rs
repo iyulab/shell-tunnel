@@ -17,6 +17,9 @@ use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "common/port.rs"]
+mod port;
+
 const BIN: &str = env!("CARGO_BIN_EXE_shell-tunnel");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -31,14 +34,7 @@ impl Drop for Killed {
 
 /// A port from a window no other test binary hands out from.
 fn reserved_port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(23_600);
-    loop {
-        let port = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert!(port < 23_700, "no free port in the window");
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    port::free_in(23_600..23_700)
 }
 
 /// `GET /api/v1` on the device's own API, or `None` while it is not up.

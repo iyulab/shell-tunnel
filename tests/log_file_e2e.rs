@@ -7,6 +7,9 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "common/port.rs"]
+mod port;
+
 const KEY: &str = "log-file-test-key-5f0c";
 
 struct Killed(Child);
@@ -55,10 +58,9 @@ fn refused(dir: &Path, args: &[&str]) -> Output {
     child.wait_with_output().expect("output")
 }
 
-/// A port nothing is listening on.
+/// A port from a window no other test binary hands out from.
 fn free_port() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("addr").port().to_string()
+    port::free_in(23_700..23_800).to_string()
 }
 
 /// `GET` with the key, retried until it is answered `200`: the server may not

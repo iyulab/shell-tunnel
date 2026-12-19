@@ -15,6 +15,9 @@ use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "common/port.rs"]
+mod port;
+
 const BIN: &str = env!("CARGO_BIN_EXE_shell-tunnel");
 
 const API_KEY: &str = "st-test-api-key-4f1c9b7e";
@@ -38,17 +41,9 @@ impl Drop for Server {
     }
 }
 
-/// A port nothing was listening on a moment ago — a check, not a reservation.
-/// The window is distinct from the ones other test binaries walk.
+/// A port from a window no other test binary hands out from.
 fn free_port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(23_000);
-    loop {
-        let port = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert!(port < 23_500, "no free port in the test window");
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    port::free_in(22_500..23_000)
 }
 
 fn spawn_server(port: u16) -> Server {
