@@ -115,7 +115,26 @@ const PUNCH_ATTEMPT_INTERVAL: Duration = Duration::from_millis(10);
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpStream;
+
+/// How long the peer at the other end of a punched socket may take over the
+/// TLS handshake. Both sides start it at once, so only one that is gone, or is
+/// not a peer of this kind, needs longer.
+const GREETING_LIMIT: Duration = Duration::from_secs(10);
+
+/// The result of a TLS handshake, or a failure when the peer lets it hang.
+pub(crate) async fn greeted<S>(
+    handshake: impl std::future::Future<Output = std::io::Result<S>>,
+) -> std::io::Result<S> {
+    tokio::time::timeout(GREETING_LIMIT, handshake)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the peer did not finish the TLS handshake within {GREETING_LIMIT:?}"),
+            ))
+        })
+}
 
 /// Bind a fresh outbound socket to `local_port` (reusing the port an
 /// already-`ESTABLISHED` control connection holds — validated viable on
@@ -139,11 +158,7 @@ pub(crate) async fn punch(
     };
 
     loop {
-        let socket = if target.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
+        let socket = crate::net::socket_for(&target)?;
         socket.set_reuseaddr(true)?;
         socket.bind(local)?;
 
@@ -186,11 +201,7 @@ pub(crate) async fn dial_with_local_port(target: &str) -> std::io::Result<(TcpSt
         )
     })?;
 
-    let socket = if remote.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
+    let socket = crate::net::socket_for(&remote)?;
     // Bind port 0 (OS-assigned) rather than a port this process picks:
     // nothing about this address needs to be predictable ahead of time, only
     // known *after* the bind so it can be reused (see `punch` above).
@@ -228,6 +239,14 @@ pub enum DirectEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpSocket;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_greets_is_given_up_on() {
+        let silent = std::future::pending::<std::io::Result<()>>();
+        let given_up = greeted(silent).await.unwrap_err();
+        assert_eq!(given_up.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn a_generated_identity_is_immediately_usable_as_a_server_config() {

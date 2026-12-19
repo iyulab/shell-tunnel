@@ -666,17 +666,15 @@ fn spawn_direct_server_role(
                 return;
             }
         };
-        let mut tls = match tokio_rustls::TlsAcceptor::from(server_config)
-            .accept(tcp)
-            .await
-        {
+        let accepting = tokio_rustls::TlsAcceptor::from(server_config).accept(tcp);
+        let mut tls = match super::direct::greeted(accepting).await {
             Ok(tls) => tls,
             Err(e) => {
                 tracing::debug!(target: "relay-client", "direct TLS accept from {from_addr} failed: {e}");
                 return;
             }
         };
-        let mut upstream = match tokio::net::TcpStream::connect(local).await {
+        let mut upstream = match crate::net::dial(local).await {
             Ok(stream) => stream,
             Err(e) => {
                 tracing::debug!(target: "relay-client", "direct socket from {from_addr}: local server unreachable: {e}");
@@ -741,10 +739,8 @@ fn spawn_direct_client_role(
         let server_name =
             rustls::pki_types::ServerName::try_from(super::direct::DIRECT_SERVER_NAME)
                 .expect("the placeholder direct-connect server name is a valid DNS name");
-        match tokio_rustls::TlsConnector::from(tls_config)
-            .connect(server_name, tcp)
-            .await
-        {
+        let connecting = tokio_rustls::TlsConnector::from(tls_config).connect(server_name, tcp);
+        match super::direct::greeted(connecting).await {
             Ok(tls) => {
                 if let Some(tx) = &events {
                     let _ = tx.send(super::direct::DirectEvent::Connected(Box::new(tls)));
@@ -839,8 +835,12 @@ async fn open_data_connection(
         .map_err(|e| format!("bad relay url: {e}"))?;
     let tls = connector(config).map_err(|e| e.to_string())?.0;
     let dial = async {
-        let (mut conn, _) = tokio_tungstenite::connect_async_tls_with_config(
+        let tcp = crate::net::dial(config.dial_target())
+            .await
+            .map_err(|e| explain_data_failure(&e.into()))?;
+        let (mut conn, _) = tokio_tungstenite::client_async_tls_with_config(
             url,
+            tcp,
             // The other end of the same ceiling: this connection reads relayed
             // request bodies and writes response bodies, and both sides must
             // agree on the limit or the disagreement shows up as a truncation on
@@ -852,7 +852,6 @@ async fn open_data_connection(
                 max_frame_size: Some(crate::relay::MAX_RELAY_FRAME),
                 ..Default::default()
             }),
-            false,
             // The recorded certificate is not read here: a data connection only
             // opens after the control channel enrolled over the same TLS
             // configuration, so a pin that failed has already been reported once
@@ -2093,7 +2092,7 @@ pub(crate) async fn send_to_relay(
         ));
     }
 
-    // `authority` keeps its port (needed for both `TcpStream::connect` and a
+    // `authority` keeps its port (needed for both the dial and a
     // correct `Host` header — `replay_locally` sends the full `local` the
     // same way, not a bare host); `bare_host` strips brackets/port for
     // `ServerName`, which rejects an IPv6 literal's `[...]` delimiters.
@@ -2111,7 +2110,7 @@ pub(crate) async fn send_to_relay(
     }
     head.push_str("\r\n");
 
-    let tcp = match tokio::net::TcpStream::connect(&authority).await {
+    let tcp = match crate::net::dial(&authority).await {
         Ok(stream) => stream,
         Err(e) => return relay_unreachable(format!("relay unreachable: {e}")),
     };

@@ -1236,7 +1236,7 @@ pub async fn serve(config: ServerConfig) -> crate::Result<()> {
 /// usable: the alternative is binding twice and racing whoever grabs it in
 /// between.
 pub async fn bind(config: &ServerConfig) -> crate::Result<tokio::net::TcpListener> {
-    tokio::net::TcpListener::bind(config.bind_address())
+    crate::net::listen(config.bind_address())
         .await
         .map_err(crate::error::ShellTunnelError::Io)
 }

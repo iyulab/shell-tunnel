@@ -313,7 +313,7 @@ pub fn relay_router(state: RelayState) -> Router {
 /// command for a relay that does not exist, and then the failure. The gateway
 /// already had this split; the relay did not.
 pub async fn bind_relay(config: &RelayConfig) -> crate::Result<tokio::net::TcpListener> {
-    tokio::net::TcpListener::bind(config.bind)
+    crate::net::listen(config.bind)
         .await
         .map_err(crate::error::ShellTunnelError::Io)
 }

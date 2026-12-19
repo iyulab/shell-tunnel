@@ -73,6 +73,7 @@ pub mod expose;
 pub mod fingerprint;
 pub mod fs;
 pub mod logging;
+mod net;
 pub mod output;
 mod process;
 pub mod relay;

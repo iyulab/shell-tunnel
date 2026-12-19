@@ -732,10 +732,15 @@ What that does *not* mean is that abandoned connections pile up. A client that
 closes, exits, or crashes takes its socket down at the TCP level, and the server
 reclaims it: measured at 600 connections opened and dropped in batches of 50, the
 server's handle count stopped moving after the first two batches and was
-identical at the twelfth. The case with no measurement is the one with no TCP
-signal either — a network path that dies silently, where no close ever arrives.
-There the connection is held until the operating system's own TCP keepalive
-notices, which on default settings is hours.
+identical at the twelfth.
+
+A machine that loses power or its network sends no close at all. The system then
+asks after it (TCP keepalive) and ends the connection when nothing answers: about
+two hours after the last traffic on default settings, which are the system's own
+(`net.ipv4.tcp_keepalive_time` on Linux). A connection that is merely quiet
+answers and stays open. This goes for connections between machines, at the
+server, the relay and a device, since 0.38.0; before, one like this with nothing left to send was
+held until the process ended.
 
 ### Endpoints
 

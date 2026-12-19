@@ -196,11 +196,8 @@ pub async fn proxy(
     }
     head.extend_from_slice(b"\r\n");
 
-    let connected = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        tokio::net::TcpStream::connect(exposure.authority()),
-    )
-    .await;
+    let connected =
+        tokio::time::timeout(CONNECT_TIMEOUT, crate::net::dial(exposure.authority())).await;
     let stream = match connected {
         Ok(Ok(stream)) => stream,
         _ => {
@@ -434,11 +431,8 @@ async fn upgrade_to_service(
     }
     head.extend_from_slice(b"\r\n");
 
-    let connected = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        tokio::net::TcpStream::connect(exposure.authority()),
-    )
-    .await;
+    let connected =
+        tokio::time::timeout(CONNECT_TIMEOUT, crate::net::dial(exposure.authority())).await;
     let Ok(Ok(mut stream)) = connected else {
         return unreachable(&mut record);
     };
