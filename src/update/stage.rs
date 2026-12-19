@@ -169,17 +169,33 @@ fn stage_with(
     })
 }
 
+/// `ETXTBSY`: Linux does not run a file that someone has open for writing. The
+/// binary was written by this process a moment ago, and a command the server is
+/// starting meanwhile holds a copy of that descriptor until its `exec`.
+/// (The standard library has a name for it from 1.83 on.)
+fn is_still_open_for_writing(e: &std::io::Error) -> bool {
+    cfg!(unix) && e.raw_os_error() == Some(26)
+}
+
 /// Run `binary --version` and require exit 0 with the line
 /// `shell-tunnel <version>`, within [`TRIAL_TIMEOUT`].
 pub(crate) fn trial_run(binary: &Path, version: &str) -> Result<(), StageError> {
-    let mut child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| StageError::TrialRun(format!("could not start: {e}")))?;
+        .stderr(Stdio::null());
     let started = Instant::now();
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(e) if is_still_open_for_writing(&e) && started.elapsed() < TRIAL_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Err(e) => return Err(StageError::TrialRun(format!("could not start: {e}"))),
+        }
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -461,6 +477,34 @@ mod tests {
             Err(StageError::TrialRun(_)) => {}
             other => panic!("9.9.9 passed as 9.9.10: {other:?}"),
         }
+    }
+
+    /// Linux only: the other systems run a file that is open for writing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_binary_still_open_for_writing_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fake");
+        std::fs::copy("/bin/true", &binary).unwrap();
+        let open = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&binary)
+            .unwrap();
+        let refused = Command::new(&binary).spawn().expect_err("a busy file runs");
+        assert!(is_still_open_for_writing(&refused), "{refused}");
+
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(open);
+        });
+        // It started, or there would be no exit and no output to speak of.
+        match trial_run(&binary, "9.9.9") {
+            Err(StageError::TrialRun(why)) => {
+                assert!(!why.starts_with("could not start"), "{why}")
+            }
+            other => panic!("/bin/true is not version 9.9.9: {other:?}"),
+        }
+        closing.join().unwrap();
     }
 
     /// Packs `binary` as this platform's release archive, under the name a

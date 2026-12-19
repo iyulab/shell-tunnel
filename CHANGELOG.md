@@ -11,6 +11,12 @@ bump may carry a behaviour change; breaking items are called out explicitly.
   after each file was most of it: several are now waited for together. Nothing is relied on before
   it is on disk, as before.
 
+### Fixed
+
+- **An automatic update on Linux is not put off for six hours because a command started while the
+  new binary was being tried.** The system refuses to run a file that is still open for writing,
+  which it could be for a moment; the trial now waits for that.
+
 ## 0.37.2 — 2026-12-19
 
 ### Fixed
