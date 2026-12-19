@@ -66,6 +66,8 @@ pub struct Args {
     pub enroll_token_file: Option<PathBuf>,
     /// Public base URL this relay is reachable at.
     pub public_base: Option<String>,
+    /// Port of the relay's status page on loopback; none unless asked for.
+    pub panel: Option<u16>,
     /// Stable name to claim on the relay (keeps one URL across reconnects).
     pub device_name: Option<String>,
     /// Update this device to the version its relay announces, once idle.
@@ -167,6 +169,7 @@ impl Default for Args {
             enroll_token: None,
             enroll_token_file: None,
             public_base: None,
+            panel: None,
             device_name: None,
             follow_relay_updates: false,
             tls_cert: None,
@@ -421,6 +424,9 @@ where
             Long("public-base") => {
                 result.public_base = Some(parser.value()?.parse()?);
             }
+            Long("panel") => {
+                result.panel = Some(parser.value()?.parse()?);
+            }
             Long("device-name") => {
                 result.device_name = Some(parser.value()?.parse()?);
             }
@@ -582,6 +588,9 @@ where
     // thing entirely.
     if result.relay && (result.tunnel || result.tunnel_command.is_some()) {
         return Err(ArgsError::Conflicting("relay", "--tunnel"));
+    }
+    if result.panel.is_some() && !result.relay {
+        return Err(ArgsError::Requires("--panel", "relay"));
     }
     if result.relay_url.is_some() && result.tunnel {
         return Err(ArgsError::Conflicting("--relay", "--tunnel"));
@@ -789,6 +798,11 @@ RELAY OPTIONS (with `relay`):
         --public-base <URL> Public base URL of this relay. A URL with no port
                             uses this relay's listen port; name a port only when
                             a proxy remaps it [default: http://<bind address>]
+        --panel <PORT>      Serve a status page on http://127.0.0.1:<PORT>/:
+                            which devices are attached, and when others left.
+                            Only this machine reaches it, and it asks for no
+                            credentials: anyone who can use this machine can read
+                            device names and addresses there
 
 CONNECT OPTIONS (with `connect`):
         --peer <DEVICE>     Forward every request to this device, through the

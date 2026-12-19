@@ -1,6 +1,6 @@
 //! Which devices are attached, and the idle connections that reach them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -110,6 +110,31 @@ impl Device {
             exchanges.total_ms = exchanges.total_ms.saturating_add(ms);
             exchanges.last_ms = ms;
             exchanges.slowest_ms = exchanges.slowest_ms.max(ms);
+        }
+    }
+
+    /// What the relay knows of this attachment, as of now.
+    pub fn summary(&self) -> DeviceSummary {
+        let measured = self
+            .exchanges
+            .lock()
+            .ok()
+            .map(|exchanges| *exchanges)
+            .filter(|exchanges| exchanges.count > 0);
+        DeviceSummary {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            attached_secs: self.attached_at.elapsed().as_secs(),
+            last_seen_secs: self
+                .last_seen
+                .lock()
+                .map(|seen| seen.elapsed().as_secs())
+                .unwrap_or_default(),
+            idle_connections: self.idle_connections(),
+            exchanges: measured.map(|e| e.count),
+            last_exchange_ms: measured.map(|e| e.last_ms),
+            mean_exchange_ms: measured.map(|e| e.total_ms / e.count),
+            slowest_exchange_ms: measured.map(|e| e.slowest_ms),
         }
     }
 
@@ -278,6 +303,83 @@ pub struct DeviceSummary {
     pub slowest_exchange_ms: Option<u64>,
 }
 
+/// How a connection to the relay ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
+    /// The device closed it, or the connection broke.
+    Closed,
+    /// The relay gave it up after [`HEARTBEAT_TIMEOUT`](super::HEARTBEAT_TIMEOUT)
+    /// of silence.
+    Silent,
+    /// The same name attached again, which usually is the device itself coming
+    /// back before the relay noticed it was gone.
+    Replaced,
+}
+
+/// One connection of a device, as the status page shows it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConnectionStatus {
+    /// How long ago it began.
+    pub began_secs_ago: u64,
+    /// How long ago it ended; `None` while it lasts.
+    pub ended_secs_ago: Option<u64>,
+    /// How it ended; `None` while it lasts.
+    pub ended: Option<Ended>,
+}
+
+/// A device the relay has seen since it started, attached or not.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeviceStatus {
+    /// Whether it is attached now.
+    pub connected: bool,
+    /// The address the relay saw it connect from, last time.
+    pub address: String,
+    /// Its connections, the latest first.
+    pub connections: Vec<ConnectionStatus>,
+    /// What the relay knows of the latest one: as of now while it lasts, as of
+    /// its end after that.
+    #[serde(flatten)]
+    pub summary: DeviceSummary,
+}
+
+/// How long an ended connection is remembered.
+const HISTORY: Duration = Duration::from_secs(24 * 60 * 60);
+/// The most connections remembered of one device, and the most devices
+/// remembered that are gone. Both are far past ordinary use: they bound what a
+/// device that reconnects without pause, or under ever new names, can hold here.
+const HISTORY_CONNECTIONS: usize = 256;
+const HISTORY_DEVICES: usize = 512;
+
+/// What is remembered of one name.
+///
+/// Values and not the `Device`: that one owns its pooled sockets, and keeping it
+/// would keep them.
+#[derive(Debug)]
+struct Seen {
+    address: SocketAddr,
+    summary: DeviceSummary,
+    /// Oldest first; only the last one can still be going on.
+    connections: VecDeque<(Instant, Option<(Instant, Ended)>)>,
+}
+
+impl Seen {
+    /// Forget what is too old or too much, but never the latest connection: it
+    /// is what says since when a device has been gone.
+    fn trim(&mut self) {
+        while self.connections.len() > HISTORY_CONNECTIONS
+            || (self.connections.len() > 1
+                && matches!(self.connections[0].1, Some((at, _)) if at.elapsed() > HISTORY))
+        {
+            self.connections.pop_front();
+        }
+    }
+
+    fn gone_since(&self) -> Option<Instant> {
+        self.connections.back()?.1.map(|(at, _)| at)
+    }
+}
+
 /// Handles handed to the control session that owns a device.
 #[derive(Debug)]
 pub struct DeviceHandles {
@@ -296,6 +398,8 @@ pub struct DeviceHandles {
 #[derive(Debug, Clone, Default)]
 pub struct DeviceRegistry {
     devices: Arc<RwLock<HashMap<String, Arc<Device>>>>,
+    /// Changed only while `devices` is held, so that the two agree.
+    seen: Arc<Mutex<HashMap<String, Seen>>>,
 }
 
 impl DeviceRegistry {
@@ -335,11 +439,14 @@ impl DeviceRegistry {
             retired_notify: tokio::sync::Notify::new(),
         });
 
-        let replaced = self
-            .devices
-            .write()
-            .ok()
-            .and_then(|mut devices| devices.insert(id, Arc::clone(&device)));
+        let replaced = self.devices.write().ok().and_then(|mut devices| {
+            let replaced = devices.insert(id, Arc::clone(&device));
+            if let Some(replaced) = &replaced {
+                self.record_end(replaced, Ended::Replaced);
+            }
+            self.record_start(&device);
+            replaced
+        });
         if let Some(replaced) = replaced {
             replaced.retire(Retirement::Superseded);
         }
@@ -364,11 +471,94 @@ impl DeviceRegistry {
             .map(|mut devices| match devices.get(&device.id) {
                 Some(current) if Arc::ptr_eq(current, device) => {
                     devices.remove(&device.id);
+                    self.record_end(device, Ended::Closed);
                     true
                 }
                 _ => false,
             })
             .unwrap_or(false)
+    }
+
+    fn record_start(&self, device: &Device) {
+        let Ok(mut seen) = self.seen.lock() else {
+            return;
+        };
+        let entry = seen.entry(device.id.clone()).or_insert_with(|| Seen {
+            address: device.reflexive_addr,
+            summary: device.summary(),
+            connections: VecDeque::new(),
+        });
+        entry.address = device.reflexive_addr;
+        entry.connections.push_back((device.attached_at, None));
+        entry.trim();
+
+        let gone = seen.values().filter(|s| s.gone_since().is_some()).count();
+        if gone > HISTORY_DEVICES {
+            let longest = seen
+                .iter()
+                .filter_map(|(id, s)| Some((s.gone_since()?, id.clone())))
+                .min();
+            if let Some((_, id)) = longest {
+                seen.remove(&id);
+            }
+        }
+    }
+
+    fn record_end(&self, device: &Device, how: Ended) {
+        let Ok(mut seen) = self.seen.lock() else {
+            return;
+        };
+        if let Some(entry) = seen.get_mut(&device.id) {
+            entry.summary = device.summary();
+            if let Some(last) = entry.connections.back_mut() {
+                last.1 = Some((Instant::now(), how));
+            }
+        }
+    }
+
+    /// Forget a name that is not attached.
+    ///
+    /// For a device that claimed none: its id was made for that one connection
+    /// and does not come back, so each reconnect would leave another device
+    /// that seems to be missing.
+    pub fn forget(&self, id: &str) {
+        if let (Ok(devices), Ok(mut seen)) = (self.devices.write(), self.seen.lock()) {
+            if !devices.contains_key(id) {
+                seen.remove(id);
+            }
+        }
+    }
+
+    /// Every device seen since the relay started, by name.
+    pub fn status(&self) -> Vec<DeviceStatus> {
+        let (Ok(devices), Ok(mut seen)) = (self.devices.read(), self.seen.lock()) else {
+            return Vec::new();
+        };
+        let mut all: Vec<DeviceStatus> = seen
+            .iter_mut()
+            .map(|(id, seen)| {
+                seen.trim();
+                let attached = devices.get(id);
+                DeviceStatus {
+                    connected: attached.is_some(),
+                    address: seen.address.to_string(),
+                    connections: seen
+                        .connections
+                        .iter()
+                        .rev()
+                        .map(|(began, ended)| ConnectionStatus {
+                            began_secs_ago: began.elapsed().as_secs(),
+                            ended_secs_ago: ended.map(|(at, _)| at.elapsed().as_secs()),
+                            ended: ended.map(|(_, how)| how),
+                        })
+                        .collect(),
+                    summary: attached
+                        .map_or_else(|| seen.summary.clone(), |device| device.summary()),
+                }
+            })
+            .collect();
+        all.sort_by(|a, b| a.summary.id.cmp(&b.summary.id));
+        all
     }
 
     /// Look up an attached device.
@@ -390,32 +580,7 @@ impl DeviceRegistry {
     /// Snapshot of every attached device, newest attachment first.
     pub fn list(&self) -> Vec<DeviceSummary> {
         let mut devices: Vec<DeviceSummary> = match self.devices.read() {
-            Ok(devices) => devices
-                .values()
-                .map(|device| {
-                    let measured = device
-                        .exchanges
-                        .lock()
-                        .ok()
-                        .map(|exchanges| *exchanges)
-                        .filter(|exchanges| exchanges.count > 0);
-                    DeviceSummary {
-                        id: device.id.clone(),
-                        label: device.label.clone(),
-                        attached_secs: device.attached_at.elapsed().as_secs(),
-                        last_seen_secs: device
-                            .last_seen
-                            .lock()
-                            .map(|seen| seen.elapsed().as_secs())
-                            .unwrap_or_default(),
-                        idle_connections: device.idle_connections(),
-                        exchanges: measured.map(|e| e.count),
-                        last_exchange_ms: measured.map(|e| e.last_ms),
-                        mean_exchange_ms: measured.map(|e| e.total_ms / e.count),
-                        slowest_exchange_ms: measured.map(|e| e.slowest_ms),
-                    }
-                })
-                .collect(),
+            Ok(devices) => devices.values().map(|device| device.summary()).collect(),
             Err(_) => Vec::new(),
         };
         devices.sort_by_key(|device| device.attached_secs);
@@ -442,6 +607,7 @@ impl DeviceRegistry {
             devices.retain(|id, device| {
                 let keep = !device.is_stale(timeout);
                 if !keep {
+                    self.record_end(device, Ended::Silent);
                     device.retire(Retirement::Evicted);
                     evicted.push(id.clone());
                 }
@@ -544,6 +710,63 @@ mod tests {
             .await
             .expect("the retirement was signalled before anyone waited");
         assert_eq!(why, Retirement::Evicted);
+    }
+
+    /// Each way of leaving is told apart, and a device that is gone stays in
+    /// the status with what was known of it.
+    #[tokio::test]
+    async fn status_remembers_how_each_connection_ended() {
+        let registry = DeviceRegistry::new();
+        let _first = registry.attach("box", None, addr());
+        let second = registry.attach("box", None, addr());
+        second.device.record_exchange(Duration::from_millis(7));
+        registry.detach(&second.device);
+        let third = registry.attach("box", Some("desk".into()), addr());
+
+        let now = registry.status();
+        assert!(now[0].connected);
+        assert_eq!(now[0].summary.label.as_deref(), Some("desk"));
+        let how: Vec<_> = now[0].connections.iter().map(|c| c.ended).collect();
+        assert_eq!(how, [None, Some(Ended::Closed), Some(Ended::Replaced)]);
+
+        third.device.record_exchange(Duration::from_millis(9));
+        std::thread::sleep(Duration::from_millis(5));
+        registry.evict_stale(Duration::from_millis(1));
+        // Its session ends after the eviction and detaches in its turn.
+        registry.detach(&third.device);
+        let gone = registry.status();
+        assert!(!gone[0].connected);
+        assert_eq!(gone[0].connections[0].ended, Some(Ended::Silent));
+        assert_eq!(gone[0].summary.last_exchange_ms, Some(9));
+    }
+
+    #[tokio::test]
+    async fn what_status_remembers_is_bounded() {
+        let registry = DeviceRegistry::new();
+        for _ in 0..HISTORY_CONNECTIONS + 20 {
+            registry.attach("busy", None, addr());
+        }
+        assert_eq!(registry.status()[0].connections.len(), HISTORY_CONNECTIONS);
+
+        for n in 0..HISTORY_DEVICES + 20 {
+            let handles = registry.attach(format!("d{n}"), None, addr());
+            registry.detach(&handles.device);
+        }
+        let status = registry.status();
+        assert!(status.len() <= HISTORY_DEVICES + 2, "{}", status.len());
+        assert!(status.iter().any(|d| d.connected), "the attached one stays");
+        assert!(!status.iter().any(|d| d.summary.id == "d0"));
+    }
+
+    #[tokio::test]
+    async fn only_a_name_that_is_not_attached_is_forgotten() {
+        let registry = DeviceRegistry::new();
+        let handles = registry.attach("once", None, addr());
+        registry.forget("once");
+        assert_eq!(registry.status().len(), 1);
+        registry.detach(&handles.device);
+        registry.forget("once");
+        assert!(registry.status().is_empty());
     }
 
     #[tokio::test]

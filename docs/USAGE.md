@@ -2208,6 +2208,42 @@ Read them for what they measure, which is narrower than "network latency":
 - Everything resets when the device re-attaches — the counters live with the
   attachment, not with the name.
 
+### A status page on the relay's machine
+
+```bash
+shell-tunnel relay -H 0.0.0.0 -p 8443 --tls-self-signed --panel 8444
+```
+
+Since 0.39.0. Open `http://localhost:8444/` in a browser on the machine the relay
+runs on. It shows every device the relay has seen since it started, those that need
+a look first: whether it is attached, when it was over the last day, and since when
+it has been gone. Opening a row adds where it connects from, how long it takes to
+answer, and how its earlier connections ended. The page asks again every 5 seconds,
+in Korean where the browser is set to it and in English otherwise.
+
+**Not taking requests** is a device that is attached, has had no data connection
+waiting for over 10 seconds and has answered nothing meanwhile — `idle_connections`
+above, the state whose callers get `503`.
+**Late to answer** is one whose heartbeat is overdue; the relay gives it up after 90
+to 120 seconds of silence.
+
+**It is reachable from that machine only, and asks for no credentials.** It listens
+on `127.0.0.1`, never on the relay's own address, and answers only to that name and
+`localhost`. Anyone who can use the machine can read device
+names, addresses and times there, and change nothing. To read it from elsewhere,
+forward the port (`ssh -L 8444:localhost:8444 <relay machine>`).
+
+It is not a page on the relay's address because a device's answers are: a script in a
+page from `/d/<name>/…` could read whatever else is served there, and a token typed
+into it.
+
+What it remembers is in memory, and starts over with the relay: a device that has not
+attached since is not shown. A device without `--device-name` gets another id each
+time it attaches, and is dropped from the page when it leaves. The request figures
+are those of the latest connection. `GET /status` on the same port is the page's data
+as JSON; it follows the page and is not a stable API — programs have
+`/relay/v1/devices`.
+
 ### Calling a device
 
 ```bash
@@ -2595,6 +2631,7 @@ still the thing to follow.
 | `--enroll-token <T>` | Secret devices present to attach (not `--api-key`). Visible to anyone who can list processes | generated |
 | `--enroll-token-file <FILE>` | Read the enrolment token from this file instead, surrounding whitespace removed (since 0.35.0). Refused together with `--enroll-token`; a device and `connect` take it too | - |
 | `--public-base <URL>` | Canonical public URL of the relay | derived from headers |
+| `--panel <PORT>` | With `relay`: serve a status page on `http://127.0.0.1:<PORT>/`, for this machine only (§5) | none |
 | `--tls-self-signed` | Serve HTTPS with a generated certificate, reused across restarts — its names are fixed when it is generated ([§5](#tls-without-a-proxy)) | `false` |
 | `--tls-cert <FILE>` / `--tls-key <FILE>` | Serve HTTPS on the relay (given together) | `shell-tunnel-{cert,key}.pem` with `--tls-self-signed` |
 

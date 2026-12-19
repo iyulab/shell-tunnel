@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay status</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#fff,#141514);--ink:light-dark(#151615,#eceeec);--soft:light-dark(#5c615e,#a3aaa6);
+--line:light-dark(#dcdfdd,#2f3331);--track:light-dark(#eceeed,#242725);--head:light-dark(#e3eee9,#1a2a24);
+--on:light-dark(#12805c,#3fc493);--warn:light-dark(#b34700,#ff9a4d);--warnbg:light-dark(#fff0e3,#38210f);--gone:light-dark(#8b918e,#6f7672)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;font-variant-numeric:tabular-nums}
+header,main{padding-inline:max(4vw,16px)}
+header{background:var(--head);padding-block:clamp(22px,3.5vw,44px)}
+.in{max-width:1240px;margin:auto}
+h1{font-size:clamp(28px,4.4vw,48px);line-height:1.1;font-weight:650;letter-spacing:-.015em;margin:0 0 10px;text-wrap:balance}
+.meta{display:flex;flex-wrap:wrap;gap:4px 22px;color:var(--soft);margin:0}
+.meta b{color:var(--ink);font-weight:600;overflow-wrap:anywhere}
+#stale{background:var(--warnbg);color:var(--ink);padding:12px max(4vw,16px);border-bottom:2px solid var(--warn)}
+#stale p{max-width:1240px;margin:auto}
+[hidden]{display:none!important}
+main{padding-block:20px 56px}
+.bar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:8px}
+#find{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--gone);border-radius:6px;min-height:44px;padding:0 12px;width:min(320px,100%)}
+.row,.axis{display:grid;grid-template-columns:minmax(0,250px) minmax(0,1fr) minmax(0,330px);gap:6px 24px;align-items:center}
+.axis{color:var(--soft);font-size:13px;padding:6px 12px}
+.ticks{display:flex;justify-content:space-between}
+ul{list-style:none;margin:0;padding:0}
+#list>li{border-top:1px solid var(--line)}#list>li:last-child{border-bottom:1px solid var(--line)}
+button.row{width:100%;font:inherit;color:inherit;text-align:start;background:none;border:0;padding:14px 12px;cursor:pointer;min-height:64px}
+button.row:hover{background:var(--track)}
+:focus-visible{outline:3px solid var(--on);outline-offset:-3px}
+.name{font-weight:650;font-size:17px;overflow-wrap:anywhere;display:block}
+.state{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--soft)}
+.state i{width:11px;height:11px;border-radius:50%;background:var(--on);flex:none}
+.warn .state{color:var(--warn);font-weight:600}.warn .state i{background:var(--warn);border-radius:2px;transform:rotate(45deg)}
+.gone .state i{background:none;border:2px solid var(--gone)}
+.strip{position:relative;height:26px;background:var(--track);border-radius:4px;overflow:hidden;display:block}
+.strip s{position:absolute;top:0;bottom:0;background:var(--on);min-width:2px}
+.strip s.now{background:var(--on)}.warn .strip s.now{background:var(--warn)}.gone .strip s{background:var(--gone)}
+.strip u{position:absolute;top:0;bottom:0;left:0;background:repeating-linear-gradient(135deg,transparent 0 5px,var(--line) 5px 6px)}
+.nums{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.nums span{display:block}.nums span span{font-size:13px;color:var(--soft)}
+.more{padding:4px 12px 22px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:8px 40px}
+.more p{margin:0;grid-column:1/-1;max-width:75ch}
+dl{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px;align-content:start}
+dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
+h2{font-size:15px;margin:0 0 4px}
+.empty{padding:48px 0;max-width:68ch}.empty h2{font-size:22px}
+pre{background:var(--track);padding:14px;border-radius:6px;overflow-x:auto;font:14px/1.5 ui-monospace,Consolas,monospace}
+.old header,.old main{opacity:.6}
+@media(max-width:820px){.row,.axis{grid-template-columns:minmax(0,1fr)}.axis>span:first-child,.axis>span:last-child{display:none}}
+</style>
+</head>
+<body>
+<div id="stale" role="alert" hidden><p></p></div>
+<header><div class="in"><h1 id="title" aria-live="polite">…</h1><p class="meta" id="meta"></p></div></header>
+<main><div class="in">
+<div class="bar"><input id="find" type="search" autocomplete="off" hidden></div>
+<div class="axis" id="axis" hidden><span></span><span class="ticks"></span><span></span></div>
+<ul id="list"></ul>
+<div class="empty" id="empty" hidden><h2></h2><p></p><pre></pre></div>
+</div></main>
+<!--mock-->
+<script>
+{
+const EVERY = 5000, DAY = 86400;
+// Devices speak every 30 s.
+const QUIET = 45;
+const ko = navigator.language.toLowerCase().startsWith('ko');
+const T = ko ? {
+  loading: '릴레이에 묻는 중…', none: '연결된 장치 없음',
+  all: n => `장치 ${n}대 모두 연결됨`, some: (a, b) => `장치 ${b}대 중 ${a}대 연결됨`,
+  warn: n => `, ${n}대 확인 필요`,
+  on: '연결됨', quiet: '신호가 늦음', dry: '요청을 받지 못함', gone: '끊김',
+  relay: '릴레이', up: '가동', addr: '주소', since: '연결 시간', goneFor: '끊긴 지', heard: '마지막 신호', ago: s => `${s} 전`,
+  reqs: '요청', mean: '평균 응답', noreq: '아직 없음', slow: '가장 느린 응답', last: '최근 응답', idle: '대기 중인 연결',
+  from: '접속해 온 곳', url: '장치 주소', label: '이름표', hist: '지난 연결', now: '지금', find: '장치 이름 찾기', nomatch: '그 이름의 장치가 없습니다.',
+  drops: n => `24시간 동안 ${n}번 끊김`, many: n => `하루 ${n}번 끊김`, drops1: '24시간 동안 끊긴 적 없음', before: '빗금은 릴레이가 켜지기 전입니다.',
+  why: {closed: '연결이 닫힘', silent: '신호가 없어 끊음', replaced: '같은 이름이 다시 접속함'},
+  dryHelp: '붙어 있지만 요청을 받을 연결이 하나도 없습니다. 장치 로그에서 새 연결이 거절되는 이유를 확인하세요.',
+  quietHelp: '정해진 시간에 신호가 오지 않았습니다. 90초 넘게 신호가 없으면 릴레이가 곧 연결을 끊습니다.',
+  stale: s => `릴레이가 ${s} 동안 답하지 않습니다. 아래는 마지막으로 받은 상태입니다.`,
+  dead: '릴레이가 답하지 않습니다. 실행 중인지 확인하세요.',
+  emptyT: '아직 붙은 장치가 없습니다', emptyP: '장치에서 아래 명령을 실행하면 이 화면에 나타납니다.',
+  d: '일', h: '시간', m: '분', s: '초', sp: ' '
+} : {
+  loading: 'Asking the relay…', none: 'No device connected',
+  all: n => n === 1 ? 'The device is connected' : `All ${n} devices connected`, some: (a, b) => `${a} of ${b} devices connected`,
+  warn: n => `, ${n} to check`,
+  on: 'Connected', quiet: 'Late to answer', dry: 'Not taking requests', gone: 'Disconnected',
+  relay: 'Relay', up: 'Up', addr: 'Address', since: 'Connected for', goneFor: 'Gone for', heard: 'Last heard', ago: s => `${s} ago`,
+  reqs: 'Requests', mean: 'Mean answer', noreq: 'None yet', slow: 'Slowest answer', last: 'Latest answer', idle: 'Connections waiting',
+  from: 'Connects from', url: 'Device address', label: 'Label', hist: 'Earlier connections', now: 'now', find: 'Find a device', nomatch: 'No device by that name.',
+  drops: n => `Disconnected ${n} ${n === 1 ? 'time' : 'times'} in 24 hours`, many: n => `dropped ${n} times in a day`, drops1: 'No disconnection in 24 hours', before: 'Hatched: before the relay started.',
+  why: {closed: 'connection closed', silent: 'stopped answering', replaced: 'the name attached again'},
+  dryHelp: 'It is attached but has no connection open to take a request on. Its log says why new ones are refused.',
+  quietHelp: 'It has not been heard from when it should have been. The relay drops a device soon after 90 seconds of silence.',
+  stale: s => `The relay has not answered for ${s}. This is the last state it reported.`,
+  dead: 'The relay does not answer. Check that it is running.',
+  emptyT: 'No device has attached yet', emptyP: 'Run this on a device and it appears here.',
+  d: 'd', h: 'h', m: 'm', s: 's', sp: ' '
+};
+document.documentElement.lang = ko ? 'ko' : 'en';
+const $ = id => document.getElementById(id);
+const el = (tag, props, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+const span = s => {
+  s = Math.max(0, Math.floor(s));
+  const [d, h, m] = [Math.floor(s / DAY), Math.floor(s % DAY / 3600), Math.floor(s % 3600 / 60)];
+  if (d) return `${d}${T.d}${h ? T.sp + h + T.h : ''}`;
+  if (h) return `${h}${T.h}${m ? T.sp + m + T.m : ''}`;
+  return m ? `${m}${T.m}` : `${s}${T.s}`;
+};
+const ms = v => v == null ? '–' : v < 1000 ? `${v} ms` : `${(v / 1000).toFixed(1)} s`;
+const dry = new Map(), open = new Set();
+let state = null, at = 0;
+
+function judge(d) {
+  if (!d.connected) return 'gone';
+  if (d.last_seen_secs > QUIET) return 'quiet';
+  return (dry.get(d.id) || 0) >= 3 ? 'dry' : 'on';
+}
+// How far back the strips go: no further than makes a relay just started readable.
+const reach = up => up < 3600 ? 3600 : up < 6 * 3600 ? 6 * 3600 : DAY;
+function strip(d, up) {
+  const all = reach(up);
+  const box = el('span', {className: 'strip'});
+  if (up < all) { const u = el('u'); u.style.width = `${100 - up / all * 100}%`; box.append(u); }
+  for (const c of d.connections) {
+    const from = Math.min(c.began_secs_ago, all), to = c.ended_secs_ago ?? 0;
+    if (to >= all) continue;
+    const s = el('s', {className: c.ended_secs_ago == null ? 'now' : ''});
+    s.style.right = `${to / all * 100}%`; s.style.width = `${(from - to) / all * 100}%`;
+    box.append(s);
+  }
+  return box;
+}
+const num = (v, l) => el('span', {}, v, el('span', {textContent: l}));
+function row(d, up) {
+  const st = judge(d), past = d.connections.filter(c => c.ended_secs_ago != null && c.ended_secs_ago < DAY);
+  const cur = d.connections.find(c => c.ended_secs_ago == null), lastGone = d.connections[0];
+  const li = el('li', {className: st === 'gone' ? 'gone' : st === 'on' ? '' : 'warn'});
+  const b = el('button', {className: 'row', type: 'button'},
+    el('span', {}, el('span', {className: 'name', textContent: d.id}), el('span', {className: 'state'}, el('i'), T[st] + (past.length >= 3 ? ` · ${T.many(past.length)}` : ''))),
+    strip(d, up),
+    el('span', {className: 'nums'},
+      num(cur ? span(cur.began_secs_ago) : lastGone ? span(lastGone.ended_secs_ago) : '–', cur ? T.since : T.goneFor),
+      num(d.exchanges ? d.exchanges.toLocaleString() : T.noreq, T.reqs), num(ms(d.mean_exchange_ms), T.mean)));
+  b.dataset.id = d.id; b.setAttribute('aria-expanded', open.has(d.id));
+  b.onclick = () => { open.has(d.id) ? open.delete(d.id) : open.add(d.id); draw(); };
+  li.append(b);
+  if (open.has(d.id)) {
+    const dl = el('dl'), add = (k, v) => v != null && dl.append(el('dt', {textContent: k}), el('dd', {textContent: v}));
+    add(T.url, d.public_url); add(T.label, d.label); add(T.from, d.address);
+    if (cur) { add(T.heard, T.ago(span(d.last_seen_secs))); add(T.idle, d.idle_connections); }
+    add(T.last, d.exchanges ? ms(d.last_exchange_ms) : null); add(T.slow, d.exchanges ? ms(d.slowest_exchange_ms) : null);
+    const ul = el('ul');
+    for (const c of past.slice(0, 8)) ul.append(el('li', {textContent: `${T.ago(span(c.ended_secs_ago))} · ${T.why[c.ended] || c.ended} · ${span(c.began_secs_ago - c.ended_secs_ago)}`}));
+    const more = el('div', {className: 'more'});
+    if (st === 'dry' || st === 'quiet') more.append(el('p', {textContent: T[st + 'Help']}));
+    more.append(dl, el('div', {}, el('h2', {textContent: past.length ? T.drops(past.length) : T.drops1}), ul, up < reach(up) ? el('span', {className: 'state', textContent: T.before}) : ''));
+    li.append(more);
+  }
+  return li;
+}
+function draw() {
+  const silent = (performance.now() - at) / 1000;
+  $('stale').hidden = !state || silent < 12;
+  document.body.className = $('stale').hidden ? '' : 'old';
+  if (state) $('stale').firstChild.textContent = T.stale(span(silent));
+  if (!state) return;
+  const ds = state.devices, on = ds.filter(d => d.connected).length;
+  const bad = ds.filter(d => ['quiet', 'dry'].includes(judge(d))).length;
+  $('title').textContent = (!on ? T.none : on === ds.length ? T.all(on) : T.some(on, ds.length)) + (bad ? T.warn(bad) : '');
+  document.title = `${on}/${ds.length} · ${T.relay}`;
+  $('meta').replaceChildren(...[[T.addr, state.public_url], [T.up, span(state.uptime_secs)], [T.relay, state.version]].filter(p => p[1]).map(([k, v]) => el('span', {}, `${k} `, el('b', {textContent: v}))));
+  const find = $('find'), q = find.value.trim().toLowerCase();
+  find.hidden = ds.length < 10; find.placeholder = T.find; find.setAttribute('aria-label', T.find);
+  $('axis').hidden = !ds.length;
+  $('axis').children[1].replaceChildren(...[4, 3, 2, 1, 0].map(n => el('span', {textContent: n ? T.ago(span(reach(state.uptime_secs) / 4 * n)) : T.now})));
+  const rank = {dry: 0, quiet: 0, gone: 1, on: 2};
+  const shown = ds.filter(d => !q || d.id.toLowerCase().includes(q) || (d.label || '').toLowerCase().includes(q))
+    .sort((a, b) => rank[judge(a)] - rank[judge(b)] || a.id.localeCompare(b.id));
+  const focus = document.activeElement?.dataset?.id;
+  $('list').replaceChildren(...shown.map(d => row(d, state.uptime_secs)));
+  if (ds.length && !shown.length) $('list').append(el('li', {className: 'empty', textContent: T.nomatch}));
+  if (focus) [...document.querySelectorAll('button.row')].find(b => b.dataset.id === focus)?.focus({preventScroll: true});
+  const e = $('empty'); e.hidden = ds.length > 0;
+  e.children[0].textContent = T.emptyT; e.children[1].textContent = T.emptyP;
+  e.children[2].textContent = `shell-tunnel --relay ${state.public_url || 'https://<relay>'} \\\n  --enroll-token-file <file> --device-name <name>`;
+}
+async function ask() {
+  try {
+    const r = await fetch('status', {cache: 'no-store', signal: AbortSignal.timeout(4000)});
+    if (!r.ok) throw r.status;
+    const had = new Map(state?.devices.map(d => [d.id, d.exchanges]));
+    state = await r.json(); at = performance.now();
+    // None waiting while requests are answered is a busy device, not a stuck one.
+    for (const d of state.devices) dry.set(d.id, d.connected && d.idle_connections === 0 && (!had.has(d.id) || had.get(d.id) === d.exchanges) ? (dry.get(d.id) || 0) + 1 : 0);
+  } catch { if (!state) $('title').textContent = T.dead; }
+  draw();
+  setTimeout(ask, EVERY);
+}
+$('title').textContent = T.loading;
+$('find').oninput = draw;
+ask();
+}
+</script>
+</body>
+</html>

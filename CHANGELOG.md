@@ -3,6 +3,15 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## 0.39.0 — unreleased
+
+### Added
+
+- **A status page for a relay**: `shell-tunnel relay --panel <PORT>` serves one on
+  `http://127.0.0.1:<PORT>/`. It shows which devices are attached, which have left, when and how,
+  and which are attached without being able to take requests. Only the relay's own machine reaches
+  it; nothing is served unless the flag is given. `docs/USAGE.md` §5.
+
 ## 0.38.0 — 2026-12-19
 
 ### Changed

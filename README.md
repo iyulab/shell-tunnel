@@ -116,6 +116,8 @@ curl -X POST https://relay.example.com:8443/d/<name>/api/v1/execute \
 
 To list what is attached without logging into any target:
 `curl -H "Authorization: Bearer <enroll-token>" https://relay.example.com:8443/relay/v1/devices`.
+Add `--panel 8444` to the relay and `http://localhost:8444/` on its machine shows the same at a
+glance, with the devices that have left.
 
 Add `--follow-relay-updates` to a device and upgrading the relay upgrades it: once idle, it
 installs the relay's version from its GitHub release (checked against the release's

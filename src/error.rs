@@ -145,7 +145,14 @@ pub fn explain_bind_failure(what: &str, addr: &str, error: &std::io::Error) -> S
     // an operator searches for.
     message.push_str(&format!("\n  {error}"));
     if error.kind() == std::io::ErrorKind::AddrInUse {
-        message.push_str("\n  Choose another port with -p, or stop whatever holds this one.");
+        let flag = if what == "status page" {
+            "--panel"
+        } else {
+            "-p"
+        };
+        message.push_str(&format!(
+            "\n  Choose another port with {flag}, or stop whatever holds this one."
+        ));
         if cfg!(windows) {
             message.push_str(
                 "\n  To find it: Get-NetTCPConnection -LocalPort <port> | Select OwningProcess",

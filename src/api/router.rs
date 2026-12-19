@@ -671,7 +671,7 @@ async fn capability_auth_middleware(
 /// Compared without the port, since the port is not what an attacker controls
 /// in a rebinding attack, and a legitimate caller may reach the same server
 /// through different ports.
-fn host_is_allowed(header: Option<&str>, allowed: &[String]) -> bool {
+pub(crate) fn host_is_allowed(header: Option<&str>, allowed: &[String]) -> bool {
     let Some(value) = header else {
         // HTTP/1.1 requires a Host header; its absence is not a shape any
         // ordinary client produces.

@@ -18,6 +18,7 @@
 pub mod client;
 #[cfg(feature = "relay-client")]
 pub mod direct;
+mod panel;
 pub mod protocol;
 pub mod proxy;
 mod reachability;
@@ -246,6 +247,7 @@ pub struct RelayState {
     /// both have to be talking about one set of counters for that to mean
     /// anything.
     limiter: Arc<RateLimiter>,
+    started: std::time::Instant,
 }
 
 impl RelayState {
@@ -256,6 +258,7 @@ impl RelayState {
             config,
             devices: DeviceRegistry::new(),
             limiter,
+            started: std::time::Instant::now(),
         }
     }
 
@@ -333,12 +336,45 @@ pub async fn serve_relay_on(
     listener: tokio::net::TcpListener,
     config: RelayConfig,
 ) -> crate::Result<()> {
+    serve_relay_with_panel(listener, None, config).await
+}
+
+/// Take the status page's socket: this machine's loopback address, always.
+pub async fn bind_panel(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    crate::net::listen(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))).await
+}
+
+/// [`serve_relay_on`], with the status page on a listener of its own.
+///
+/// The page asks for no credentials, so `panel` has to be a loopback address:
+/// any other is refused. [`bind_panel`] makes one.
+pub async fn serve_relay_with_panel(
+    listener: tokio::net::TcpListener,
+    panel: Option<tokio::net::TcpListener>,
+    config: RelayConfig,
+) -> crate::Result<()> {
+    if let Some(address) = panel.as_ref().and_then(|p| p.local_addr().ok()) {
+        if !address.ip().is_loopback() {
+            return Err(ShellTunnelError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the status page is served on a loopback address only",
+            )));
+        }
+    }
     let bind = config.bind;
     #[cfg(feature = "tls")]
     let tls = config.tls.clone();
     let pool_recycle_interval = config.pool_recycle_interval;
     let state = RelayState::new(config);
     let router = relay_router(state.clone());
+    if let Some(panel) = panel {
+        let page = panel::router(state.clone());
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(panel, page).await {
+                tracing::warn!(target: "relay", %error, "the status page has stopped");
+            }
+        });
+    }
 
     // A device that vanished without closing its socket looks identical to an
     // idle one, so entries are reaped on heartbeat staleness instead.
@@ -525,6 +561,7 @@ async fn control_session(
     // relay usable when whoever calls the device cannot read its console. An
     // unnamed one gets a random id, which nobody can guess but which changes
     // every time it attaches.
+    let named = device_name.is_some();
     let device_id = match device_name {
         Some(name) if !is_valid_device_name(&name) => {
             reject_and_close(
@@ -692,6 +729,9 @@ async fn control_session(
 
     if state.devices.detach(&device) {
         tracing::info!(target: "relay", device_id = %device_id, "device detached");
+    }
+    if !named {
+        state.devices.forget(&device_id);
     }
 }
 

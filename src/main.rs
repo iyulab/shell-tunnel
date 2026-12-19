@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shell_tunnel::config::{Posture, PublicExposure};
-use shell_tunnel::relay::{serve_relay_on, RelayConfig};
+use shell_tunnel::relay::{serve_relay_with_panel, RelayConfig};
 use shell_tunnel::security::CapabilitySet;
 use shell_tunnel::tunnel::{self, TunnelHandle};
 use shell_tunnel::{logging, parse_args, print_help, print_version, Args, Config};
@@ -1153,9 +1153,30 @@ async fn run_relay(args: &Args) -> shell_tunnel::Result<()> {
         }
     };
 
+    // Also before anything is announced, and for the same reason. A page that
+    // was asked for and cannot be served stops the start: running on without it
+    // would look like a relay whose page is broken.
+    let panel = match args.panel {
+        None => None,
+        Some(port) => match shell_tunnel::relay::bind_panel(port).await {
+            Ok(panel) => Some(panel),
+            Err(e) => {
+                let address = format!("127.0.0.1:{port}");
+                eprintln!(
+                    "{}",
+                    shell_tunnel::error::explain_bind_failure("status page", &address, &e)
+                );
+                std::process::exit(1);
+            }
+        },
+    };
+
     match &reachable {
         Some(url) => outln!("\nRelay:        {url}"),
         None => outln!("\nRelay:        listening on {bind}"),
+    }
+    if let Some(address) = panel.as_ref().and_then(|p| p.local_addr().ok()) {
+        outln!("Status page:  http://{address}/   (this machine only)");
     }
     if generated {
         outln!("Enroll token: {enroll_token}   (generated)");
@@ -1243,7 +1264,7 @@ async fn run_relay(args: &Args) -> shell_tunnel::Result<()> {
         }
     }
 
-    serve_relay_on(listener, config).await
+    serve_relay_with_panel(listener, panel, config).await
 }
 
 /// Serve locally while attached to a self-hosted relay.
