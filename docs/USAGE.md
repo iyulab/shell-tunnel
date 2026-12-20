@@ -2019,7 +2019,7 @@ The relay derives the URL it advertises from each connection's `Host`,
 address, and the relay takes it for everybody's: all callers and devices share one
 rate-limit budget, so one of them guessing can shut the others out; the status page
 and a device's audit trail show the proxy; and `connect`'s direct socket to a device
-(below) cannot succeed. `--trusted-proxy` (not in 0.39.0 and earlier) names the
+(below) cannot succeed. `--trusted-proxy` (since 0.40.0) names the
 address the proxy connects from, and the relay then takes a caller's address from
 the `X-Forwarded-For` the proxy sends:
 
@@ -2655,7 +2655,7 @@ still the thing to follow.
 | `--enroll-token-file <FILE>` | Read the enrolment token from this file instead, surrounding whitespace removed (since 0.35.0). Refused together with `--enroll-token`; a device and `connect` take it too | - |
 | `--public-base <URL>` | Canonical public URL of the relay | derived from headers |
 | `--panel <PORT>` | With `relay`: serve a status page on `http://127.0.0.1:<PORT>/`, for this machine only (§5) | none |
-| `--trusted-proxy <IP>` | With `relay`: the address a reverse proxy in front connects from, whose `X-Forwarded-For` then says who is calling (§5). Repeatable; an IP address, not a name or a range. Not in 0.39.0 and earlier | none |
+| `--trusted-proxy <IP>` | With `relay`: the address a reverse proxy in front connects from, whose `X-Forwarded-For` then says who is calling (§5). Repeatable; an IP address, not a name or a range. Since 0.40.0 | none |
 | `--tls-self-signed` | Serve HTTPS with a generated certificate, reused across restarts — its names are fixed when it is generated ([§5](#tls-without-a-proxy)) | `false` |
 | `--tls-cert <FILE>` / `--tls-key <FILE>` | Serve HTTPS on the relay (given together) | `shell-tunnel-{cert,key}.pem` with `--tls-self-signed` |
 
