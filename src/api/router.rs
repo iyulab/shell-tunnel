@@ -300,7 +300,7 @@ async fn client_address_middleware(
         // Parsed rather than copied: the trail is a file people read, and a
         // header is whatever bytes the relay's caller put near it.
         .and_then(|text| text.parse::<std::net::SocketAddr>().ok())
-        .map(|addr| addr.to_string());
+        .map(crate::relay::forwarded::shown);
     let peer = request
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()

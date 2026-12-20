@@ -18,6 +18,7 @@
 pub mod client;
 #[cfg(feature = "relay-client")]
 pub mod direct;
+pub(crate) mod forwarded;
 mod panel;
 pub mod protocol;
 pub mod proxy;
@@ -115,7 +116,8 @@ pub struct RelayConfig {
     /// The relay is the only place this can work for proxied traffic: a device
     /// replays requests to its own loopback listener, so *its* limiter sees
     /// 127.0.0.1 for every caller and cannot tell them apart. Here the real
-    /// client address is still visible.
+    /// client address is still visible — behind a reverse proxy, only with
+    /// [`RelayConfig::trusted_proxies`].
     pub rate_limit: RateLimitConfig,
     /// Serve HTTPS directly instead of relying on a reverse proxy.
     #[cfg(feature = "tls")]
@@ -131,6 +133,13 @@ pub struct RelayConfig {
     /// Defaults to [`DEFAULT_POOL_RECYCLE_INTERVAL`]. Overridable mainly so a
     /// test can shrink it rather than waiting tens of seconds for a real sweep.
     pub pool_recycle_interval: Duration,
+    /// Reverse proxies whose `X-Forwarded-For` says who is calling.
+    ///
+    /// Empty by default: the address of a connection is then its peer's, and
+    /// the header is a caller's claim about itself. Whatever can connect from a
+    /// listed address can name any caller — for a loopback address, every
+    /// process on this machine.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
 }
 
 impl RelayConfig {
@@ -144,7 +153,15 @@ impl RelayConfig {
             tls: None,
             public_base: None,
             pool_recycle_interval: DEFAULT_POOL_RECYCLE_INTERVAL,
+            trusted_proxies: Vec::new(),
         }
+    }
+
+    /// Take the caller's address from `X-Forwarded-For` on connections from
+    /// these addresses. See [`RelayConfig::trusted_proxies`].
+    pub fn with_trusted_proxies(mut self, proxies: Vec<std::net::IpAddr>) -> Self {
+        self.trusted_proxies = proxies;
+        self
     }
 
     /// Terminate TLS in-process using these files.
@@ -293,8 +310,9 @@ impl RelayState {
 /// socket rather than keeping it.
 pub fn relay_router(state: RelayState) -> Router {
     let limiter = Arc::clone(&state.limiter);
+    let trusted: Arc<[std::net::IpAddr]> = state.config.trusted_proxies.clone().into();
 
-    Router::new()
+    let router = Router::new()
         .route("/health", get(|| async { "OK" }))
         .route("/relay/v1/control", get(control_handler))
         .route("/relay/v1/data", get(data_handler))
@@ -303,8 +321,17 @@ pub fn relay_router(state: RelayState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             limiter,
             rate_limit_middleware,
+        ));
+    // Outside the limiter, which counts by the address this settles.
+    let router = if trusted.is_empty() {
+        router
+    } else {
+        router.layer(axum::middleware::from_fn_with_state(
+            trusted,
+            forwarded::caller_address,
         ))
-        .with_state(state)
+    };
+    router.with_state(state)
 }
 
 /// Take the relay's listening socket, before anything is announced.
@@ -596,7 +623,8 @@ async fn control_session(
     let enrolled = RelayMessage::Enrolled {
         device_id: device_id.clone(),
         public_url,
-        reflexive_addr: Some(peer.to_string()),
+        // Port 0 is a proxy that named the address without its port.
+        reflexive_addr: (peer.port() != 0).then(|| peer.to_string()),
         attach_id: Some(device.attach_id.clone()),
         relay_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         streams_responses: true,
@@ -1366,6 +1394,17 @@ fn direct_request_outcome(
     let Some(peer_device) = devices.get(target) else {
         return Some(direct_unavailable::NO_SUCH_DEVICE);
     };
+    // Port 0: a proxy in front of this relay named the address without its port,
+    // which leaves the other side nothing to open.
+    if requester_addr.port() == 0 || peer_device.reflexive_addr.port() == 0 {
+        tracing::info!(
+            target: "relay",
+            device_id = %requester_id,
+            peer_device_id = %target,
+            "declined a direct connection: the proxy in front of this relay does not say which port a device connects from"
+        );
+        return Some(direct_unavailable::UNROUTABLE_PEER_ADDRESS);
+    }
     // Refuse the pairs that cannot work before signalling anything. The relay
     // is the only party that sees both addresses, and a requester told now
     // spends one relay round trip instead of the whole punch deadline — every
@@ -1470,6 +1509,25 @@ mod tests {
         // The point of refusing here rather than after the fact: the target is
         // never woken, so neither side spends the punch deadline.
         assert!(handles[0].signal_rx.try_recv().is_err());
+    }
+
+    /// A proxy in front that names addresses without ports leaves nothing to dial.
+    #[test]
+    fn a_direct_request_is_refused_where_a_port_is_unknown() {
+        for (requester, target) in [
+            ("203.0.113.5:40000", "198.51.100.7:0"),
+            ("203.0.113.5:0", "198.51.100.7:9000"),
+        ] {
+            let (registry, mut handles) = registry_with(&[("target", target)]);
+            let outcome = direct_request_outcome(
+                &registry,
+                "requester",
+                requester.parse().unwrap(),
+                "target",
+            );
+            assert_eq!(outcome, Some(direct_unavailable::UNROUTABLE_PEER_ADDRESS));
+            assert!(handles[0].signal_rx.try_recv().is_err());
+        }
     }
 
     #[test]

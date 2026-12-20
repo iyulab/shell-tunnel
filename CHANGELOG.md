@@ -5,6 +5,18 @@ bump may carry a behaviour change; breaking items are called out explicitly.
 
 ## Unreleased
 
+### Added
+
+- **A relay behind a reverse proxy can tell its callers apart**: `--trusted-proxy <IP>` names the
+  address the proxy connects from, and the relay then takes the address of a caller or device from
+  the `X-Forwarded-For` the proxy sends. Without it everybody behind the proxy shares one rate-limit
+  budget, and the status page and a device's audit trail show the proxy. The header is ignored on
+  every other connection, and nothing changes unless the flag is given. `docs/USAGE.md` §5.
+
+### Changed
+
+- **Library: `RelayConfig` has a field more**, `trusted_proxies`; `RelayConfig::new` leaves it empty.
+
 ### Fixed
 
 - **A device tries every address a relay's name has**, not only the first. Where a name has an IPv6

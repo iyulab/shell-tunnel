@@ -121,13 +121,10 @@ pub enum RelayMessage {
         /// information (no hint available), which is why this is `Option`
         /// rather than defaulting to an empty string.
         ///
-        /// Behind this relay's own documented reverse-proxy TLS-termination
-        /// deployment mode (see `observed_base()` in `mod.rs`), the address
-        /// this relay observes is the proxy's own address, not a usable STUN
-        /// hint for a real peer — the connection info axum sees is the
-        /// proxy's socket, not the device's. This field can be structurally
-        /// useless in that deployment mode, and a later phase building a
-        /// direct-connect attempt on top of it needs to account for that.
+        /// Behind a reverse proxy this is the proxy's own address, which is of
+        /// no use to a peer, unless the relay trusts that proxy to name the
+        /// device's (`RelayConfig::trusted_proxies`). `None` too where such a
+        /// proxy names it without a port.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reflexive_addr: Option<String>,
         /// Identifies this one attachment, as distinct from the name, which
@@ -241,7 +238,8 @@ pub mod direct_unavailable {
     pub const SELF_TARGET: &str = "self-target";
     /// The two devices' observed addresses cannot reach each other: one is
     /// private to its own network and the other is outside it, so the address
-    /// each would be told to open is meaningless to the other. Unlike every
+    /// each would be told to open is meaningless to the other — or a proxy in
+    /// front of the relay named one without its port. Unlike every
     /// other reason here this one does not change on a retry — it is a
     /// property of where the relay sits relative to the two devices, and the
     /// answer is the same until one of them moves.

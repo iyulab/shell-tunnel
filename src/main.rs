@@ -1041,6 +1041,7 @@ async fn run_relay(args: &Args) -> shell_tunnel::Result<()> {
     if let Some(base) = &args.public_base {
         config = config.with_public_base(base);
     }
+    config = config.with_trusted_proxies(args.trusted_proxies.clone());
     if args.no_rate_limit {
         config = config.without_rate_limit();
     }

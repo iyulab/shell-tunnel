@@ -541,7 +541,7 @@ impl DeviceRegistry {
                 let attached = devices.get(id);
                 DeviceStatus {
                     connected: attached.is_some(),
-                    address: seen.address.to_string(),
+                    address: super::forwarded::shown(seen.address),
                     connections: seen
                         .connections
                         .iter()

@@ -1870,7 +1870,9 @@ the *relay* saw the caller at — the relay sends it, and a device believes it o
 on a request that also carries that device's own relay marker; over any other
 connection a caller's claim about its own address is discarded, so it cannot put
 a false one in the trail. Behind a reverse proxy in front of the relay that
-address is the proxy's: the relay does not read `X-Forwarded-For`. A request that
+address is the proxy's, unless the relay was started with `--trusted-proxy` (§5);
+it then has no port where the proxy gave none (an older device writes port `0`).
+A request that
 came over a direct-connect socket shows the loopback address of the local proxy,
 as the device's rate limiter does (§5). `client` is on every event that names an
 authenticated caller and on `denied` events. It is absent from events no request
@@ -2009,16 +2011,38 @@ enough:
 relay.example.com { reverse_proxy 127.0.0.1:8443 }
 ```
 
-The relay derives the URL it advertises from each connection's `Host` /
-`X-Forwarded-*` headers, so nothing else is needed behind a proxy.
+The relay derives the URL it advertises from each connection's `Host`,
+`X-Forwarded-Host` and `X-Forwarded-Proto` headers.
 `--public-base https://relay.example.com` pins a canonical one.
 
-**A proxy in front costs one thing.** The relay reads each device's address off
-its own socket, so behind a proxy every device looks like the proxy — and
-`connect`'s direct socket to a device (below) can then never succeed. Nothing
-fails: those requests take the relay path, which is what they would have done
-anyway. Terminating TLS on the relay itself, the next section, is what keeps
-that faster path available.
+**Tell the relay about the proxy.** Every connection then comes from the proxy's
+address, and the relay takes it for everybody's: all callers and devices share one
+rate-limit budget, so one of them guessing can shut the others out; the status page
+and a device's audit trail show the proxy; and `connect`'s direct socket to a device
+(below) cannot succeed. `--trusted-proxy` (not in 0.39.0 and earlier) names the
+address the proxy connects from, and the relay then takes a caller's address from
+the `X-Forwarded-For` the proxy sends:
+
+```
+shell-tunnel relay -H 127.0.0.1 -p 8443 --trusted-proxy 127.0.0.1
+```
+
+- The header is read from its right-hand end, and only past addresses that are
+  trusted; on a connection from anywhere else it is ignored. Repeat the flag for
+  each proxy in a chain.
+- **The proxy has to write the header itself**, adding to it or replacing it. One
+  that passes on what a caller sent lets every caller choose an address.
+- **Whatever can connect from a trusted address can name any caller.** For
+  `127.0.0.1` that is every process on the relay's machine, the commands of a
+  device that runs there included.
+- A proxy that sends the port too (`203.0.113.9:51000`, `[2001:db8::9]:51000`)
+  leaves the direct socket possible. Without the port the relay declines it at once,
+  and those requests take the relay path. nginx's `$remote_addr:$remote_port` is
+  right for IPv4 only: it puts no brackets around an IPv6 address, and the relay then
+  reads another address or none. Where callers come over IPv6, send `$remote_addr`.
+- A proxy that only passes TLS on, without opening it, has no header to write. The
+  one that opens it has to learn the address from the first, by PROXY protocol for
+  example. The relay itself does not read PROXY protocol.
 
 ### TLS without a proxy
 
@@ -2288,12 +2312,11 @@ time, but it carries one request at a time — there is no pipelining or multipl
 
 **Known limitation:** the peer's address for the direct attempt is the one the relay observed on
 its own control connection, not one the peer reports about itself. If the relay itself sits
-behind a reverse proxy or load balancer — the situation "TLS without a proxy" (§5) exists to
-let an operator avoid — every attached device's observed address collapses to the proxy's, and
-a direct attempt to any of them cannot succeed — every filesystem request then falls back to
-the relay path, correctly and without failing the request, exactly as it would for any other
-reason direct is unavailable. There is nothing to configure around this; it is a property of
-what a relay behind a proxy can see.
+behind a reverse proxy or load balancer, every attached device's observed address collapses to
+the proxy's, and a direct attempt to any of them cannot succeed — every filesystem request then
+falls back to the relay path, correctly and without failing the request, exactly as it would for
+any other reason direct is unavailable. `--trusted-proxy`, with a proxy that sends the port of a
+connection as well as its address, gives the relay back what the proxy hides (§5).
 
 **The same collapse has a second cause, and it needs no proxy at all: a relay
 placed inside the network of some of the devices it serves.** Every device on
@@ -2302,11 +2325,10 @@ outside it is handed an address that does not route from where it stands, and
 two devices *inside* it are handed an address they share — which a gateway
 generally will not turn back on itself. This is the more common way to arrive
 here than the proxy above, because putting the relay next to the machines it
-serves is the obvious first thing to try. Unlike the proxy case there is
-something to configure around it: **a direct attempt is possible only when the
+serves is the obvious first thing to try. **A direct attempt is possible only when the
 relay sits outside both peers' networks**, which is the same requirement a STUN
 server has and for the same reason. A relay on a host with its own public
-address meets it; one reached through a proxy does not, per the paragraph above.
+address meets it; one reached through a proxy does only as the paragraph above says.
 
 **One of those two shapes the relay can recognise, and it now says so instead of
 letting the attempt run.** When the address it observed for one device is private
@@ -2447,7 +2469,8 @@ equivalent to every device key on the relay, and replace it if it leaks.
 ### Rate limiting on the relay
 
 Every relay route except `/health` is limited per client IP (100/minute by
-default, `--no-rate-limit` to disable). This is not decoration, and it holds two
+default, `--no-rate-limit` to disable); behind a reverse proxy that is the proxy's,
+one for everybody, without `--trusted-proxy`. This is not decoration, and it holds two
 things back rather than one: enrolment attempts land on `/relay/v1/control`, so
 without a limit a weak enrolment token can be guessed at line speed — and it is
 also the only thing bounding the device-name lookup described below. A relay
@@ -2505,8 +2528,8 @@ header name anyone can spell — a request from anywhere else carrying the heade
 is counted like any other and the header is dropped before any handler sees
 it.) Before 0.25.0 the device counted every relayed caller as one client, and
 its own 100/minute was a second ceiling of the same size on the same upload.
-The relay still sees the real address, and its numbers are the ones a relayed
-caller is told about. **A request arriving over a direct-connect socket (§5,
+The relay still sees the caller's address (behind a reverse proxy, with
+`--trusted-proxy`), and its numbers are the ones a relayed caller is told about. **A request arriving over a direct-connect socket (§5,
 `connect`) carries no marker**: that path pipes bytes to the device's server
 without parsing them, so the device's limiter still counts it as one loopback
 client — 100 requests a minute shared by every direct peer, which at the direct
@@ -2632,6 +2655,7 @@ still the thing to follow.
 | `--enroll-token-file <FILE>` | Read the enrolment token from this file instead, surrounding whitespace removed (since 0.35.0). Refused together with `--enroll-token`; a device and `connect` take it too | - |
 | `--public-base <URL>` | Canonical public URL of the relay | derived from headers |
 | `--panel <PORT>` | With `relay`: serve a status page on `http://127.0.0.1:<PORT>/`, for this machine only (§5) | none |
+| `--trusted-proxy <IP>` | With `relay`: the address a reverse proxy in front connects from, whose `X-Forwarded-For` then says who is calling (§5). Repeatable; an IP address, not a name or a range. Not in 0.39.0 and earlier | none |
 | `--tls-self-signed` | Serve HTTPS with a generated certificate, reused across restarts — its names are fixed when it is generated ([§5](#tls-without-a-proxy)) | `false` |
 | `--tls-cert <FILE>` / `--tls-key <FILE>` | Serve HTTPS on the relay (given together) | `shell-tunnel-{cert,key}.pem` with `--tls-self-signed` |
 
@@ -2770,7 +2794,7 @@ startup rather than serving local-only.
 | `--actions <FILE> cannot be used: … action '<id>': …` (exit status 2) | a definition is wrong — the message names the action and the field | fix that definition; the whole file is refused, not just the action |
 | `` `action:<id>` grants an action that is not defined `` (exit status 2) | `--capabilities` names an action the `--actions` file does not define | correct the name, or define it |
 | **422** `INVALID_PARAMS` on `/api/v1/actions/{id}` | a parameter is missing, unknown, or the wrong shape; `details` names it | send what `GET /api/v1/actions` lists for that action |
-| **429** | rate limit | wait `Retry-After` seconds. `X-RateLimit-Remaining` is `0` on a refusal, over a relay as well as directly (§5) — before 0.19.0 a relayed one reported the relay's spare budget instead. Over a relay, a `429` means device-name misses or refused credentials from your address, not volume: a request an attached device accepts is refunded (§5, since 0.25.0). Before 0.25.0 it meant volume too — 100 relayed requests a minute, from either limiter — which is where a chunked upload stopped every 26 MiB |
+| **429** | rate limit | wait `Retry-After` seconds. `X-RateLimit-Remaining` is `0` on a refusal, over a relay as well as directly (§5) — before 0.19.0 a relayed one reported the relay's spare budget instead. Over a relay, a `429` means device-name misses or refused credentials from your address — or from anyone's, behind a reverse proxy the relay was not told about (§5) — not volume: a request an attached device accepts is refunded (§5, since 0.25.0). Before 0.25.0 it meant volume too — 100 relayed requests a minute, from either limiter — which is where a chunked upload stopped every 26 MiB |
 | `relay certificate does not match --relay-fingerprint` | the pinned value is not the certificate the relay is serving — a relay that regenerated its certificate has a new one | the message prints both fingerprints; copy the relay's current one from the `Devices join with:` line of its banner ([§5](#tls-without-a-proxy)). Retrying does not help until the pin or that certificate changes |
 | `invalid peer certificate: BadSignature` | `--relay-ca` is not the certificate the relay is serving | copy the relay's *current* `shell-tunnel-cert.pem` |
 | `invalid peer certificate: certificate not valid for name "<host>"` | certificate does not cover the dialled name — the relay banner says so too, on the line under `Certificate covers:` | delete the certificate and key, then restart the relay with `--public-base <name>`; or join with `--relay-fingerprint`, which does not check the name |

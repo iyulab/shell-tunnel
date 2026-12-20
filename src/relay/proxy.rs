@@ -55,7 +55,8 @@ pub const VIA_RELAY_STREAMS_HEADER: &str = "x-shell-tunnel-relay-streams";
 /// the request also carries the marker of its own relay client
 /// (`security::RELAY_HOP_HEADER`); anywhere else it is a caller's claim about
 /// itself, and the server discards it. Behind a reverse proxy in front of the
-/// relay the address is the proxy's — the relay does not read `X-Forwarded-For`.
+/// relay the address is the proxy's, unless the relay was told to trust that
+/// proxy (`RelayConfig::trusted_proxies`); the port is 0 where the proxy gave none.
 pub const VIA_RELAY_CLIENT_HEADER: &str = "x-shell-tunnel-relay-client";
 
 /// Request metadata sent to the device ahead of the body.

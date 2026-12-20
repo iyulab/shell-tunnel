@@ -68,6 +68,8 @@ pub struct Args {
     pub public_base: Option<String>,
     /// Port of the relay's status page on loopback; none unless asked for.
     pub panel: Option<u16>,
+    /// Proxies in front of the relay whose `X-Forwarded-For` it believes.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
     /// Stable name to claim on the relay (keeps one URL across reconnects).
     pub device_name: Option<String>,
     /// Update this device to the version its relay announces, once idle.
@@ -170,6 +172,7 @@ impl Default for Args {
             enroll_token_file: None,
             public_base: None,
             panel: None,
+            trusted_proxies: Vec::new(),
             device_name: None,
             follow_relay_updates: false,
             tls_cert: None,
@@ -427,6 +430,9 @@ where
             Long("panel") => {
                 result.panel = Some(parser.value()?.parse()?);
             }
+            Long("trusted-proxy") => {
+                result.trusted_proxies.push(parser.value()?.parse()?);
+            }
             Long("device-name") => {
                 result.device_name = Some(parser.value()?.parse()?);
             }
@@ -591,6 +597,9 @@ where
     }
     if result.panel.is_some() && !result.relay {
         return Err(ArgsError::Requires("--panel", "relay"));
+    }
+    if !result.trusted_proxies.is_empty() && !result.relay {
+        return Err(ArgsError::Requires("--trusted-proxy", "relay"));
     }
     if result.relay_url.is_some() && result.tunnel {
         return Err(ArgsError::Conflicting("--relay", "--tunnel"));
@@ -803,6 +812,14 @@ RELAY OPTIONS (with `relay`):
                             Only this machine reaches it, and it asks for no
                             credentials: anyone who can use this machine can read
                             device names and addresses there
+        --trusted-proxy <IP>
+                            A reverse proxy in front of this relay, by the
+                            address it connects from (repeatable). The
+                            X-Forwarded-For it sends then tells callers and
+                            devices apart; without this they all count as the
+                            proxy. Anything that can connect from that address
+                            can name any caller, so for 127.0.0.1 that is every
+                            process on this machine
 
 CONNECT OPTIONS (with `connect`):
         --peer <DEVICE>     Forward every request to this device, through the
