@@ -3,6 +3,14 @@
 Notable changes per release. Dates are UTC. This project is pre-1.0, so a minor
 bump may carry a behaviour change; breaking items are called out explicitly.
 
+## Unreleased
+
+### Fixed
+
+- **A device tries every address a relay's name has**, not only the first. Where a name has an IPv6
+  and an IPv4 address and the relay answers on one of them, whether the device could attach
+  depended on which the system gave first.
+
 ## 0.39.0 — 2026-12-19
 
 ### Added

@@ -192,15 +192,26 @@ pub(crate) async fn punch(
 /// Used once per `attach()` cycle for the control connection itself — the
 /// port this returns is what every direct-connect punch during that cycle
 /// reuses (plan §4.5: `run()` is the only thing that knows this port).
-pub(crate) async fn dial_with_local_port(target: &str) -> std::io::Result<(TcpStream, u16)> {
-    let mut addrs = tokio::net::lookup_host(target).await?;
-    let remote = addrs.next().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{target} did not resolve to any address"),
-        )
-    })?;
+///
+/// Every address the name has is tried in turn, as `crate::net::dial` does: the
+/// relay may answer on one family and the name have both.
+pub(crate) async fn dial_with_local_port(
+    target: impl tokio::net::ToSocketAddrs,
+) -> std::io::Result<(TcpStream, u16)> {
+    let mut failure = std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "the name did not resolve to any address",
+    );
+    for remote in tokio::net::lookup_host(target).await? {
+        match dial_one(remote).await {
+            Ok(dialled) => return Ok(dialled),
+            Err(e) => failure = e,
+        }
+    }
+    Err(failure)
+}
 
+async fn dial_one(remote: SocketAddr) -> std::io::Result<(TcpStream, u16)> {
     let socket = crate::net::socket_for(&remote)?;
     // Bind port 0 (OS-assigned) rather than a port this process picks:
     // nothing about this address needs to be predictable ahead of time, only
@@ -246,6 +257,21 @@ mod tests {
         let silent = std::future::pending::<std::io::Result<()>>();
         let given_up = greeted(silent).await.unwrap_err();
         assert_eq!(given_up.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// Port 0 stands for the address that does not work: connecting to it fails
+    /// at once on every system.
+    #[tokio::test]
+    async fn an_address_that_does_not_work_is_followed_by_the_next() {
+        let listener = crate::net::listen("127.0.0.1:0").await.unwrap();
+        let works = listener.local_addr().unwrap();
+        let fails = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0));
+        let limit = std::time::Duration::from_secs(60);
+        let alone = tokio::time::timeout(limit, dial_with_local_port(fails)).await;
+        assert!(alone.expect("it fails at once").is_err());
+        let both = [fails, works];
+        let (stream, _) = dial_with_local_port(&both[..]).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), works);
     }
 
     #[test]
